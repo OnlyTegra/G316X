@@ -96,7 +96,7 @@ cargo test
 
 ```text
 G316X/
-├── Cargo.toml                 # Crate manifest (g316x_rgb v0.1.0)
+├── Cargo.toml                 # Crate manifest (g316x_rgb v0.2.0)
 ├── Cargo.lock                 # Locked dependency versions
 ├── Logitech_G316_X_98.js      # Keyboard hardware/LED reference script
 ├── src/

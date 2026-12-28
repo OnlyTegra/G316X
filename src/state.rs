@@ -6,9 +6,15 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::effects::reactive_ripple::ReactiveRippleEffect;
+use crate::effects::starlight::StarlightEffect;
+use crate::effects::{
+    color_wave::sample_color_wave, led_spatial_info, rainbow_full::sample_rainbow_full, Effect,
+    EffectContext, EffectParams,
+};
 use crate::layout::{
-    find_key_index_by_id, find_light_bar_index_by_id, CANVAS_WIDTH, KEYS, KEY_COUNT,
-    LIGHT_BAR_COUNT, LIGHT_BAR_ZONES,
+    find_key_index_by_id, find_light_bar_index_by_id, KEYS, KEY_COUNT, LIGHT_BAR_COUNT,
+    LIGHT_BAR_ZONES,
 };
 
 const DEFAULT_COLOR: (u8, u8, u8) = (0, 170, 255);
@@ -18,7 +24,7 @@ const MAX_RAINBOW_SPEED: f32 = 360.0;
 pub const DEFAULT_AFK_TIMEOUT_SECS: u16 = 60;
 pub const MIN_AFK_TIMEOUT_SECS: u16 = 10;
 pub const MAX_AFK_TIMEOUT_SECS: u16 = 600;
-const CONFIG_VERSION: u32 = 3;
+const CONFIG_VERSION: u32 = 4;
 const CONFIG_FILE_NAME: &str = "config.json";
 const CONFIG_APP_DIR: &str = "g316x_rgb";
 
@@ -68,6 +74,9 @@ impl Default for RgbColor {
 pub enum LedMode {
     Static(u8, u8, u8),
     Rainbow,
+    RainbowFull,
+    Starlight,
+    ReactiveRipple,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -134,6 +143,8 @@ struct KeyboardConfig {
     afk_enabled: bool,
     #[serde(default = "default_afk_timeout_secs")]
     afk_timeout_secs: u16,
+    #[serde(default)]
+    effect_params: EffectParams,
     keys: Vec<SavedLedEntry>,
     light_bar: Vec<SavedLedEntry>,
 }
@@ -237,7 +248,11 @@ pub struct KeyboardState {
     light_bar_modes: Vec<LedMode>,
     language: String,
     rainbow_phase: f32,
+    elapsed_secs: f32,
     rainbow_speed_deg_per_sec: f32,
+    effect_params: EffectParams,
+    starlight: StarlightEffect,
+    reactive_ripple: ReactiveRippleEffect,
     afk_enabled: bool,
     afk_timeout_secs: u16,
     config_revision: u64,
@@ -260,7 +275,11 @@ impl KeyboardState {
             light_bar_modes: vec![initial_mode; LIGHT_BAR_COUNT],
             language: default_language(),
             rainbow_phase: 0.0,
+            elapsed_secs: 0.0,
             rainbow_speed_deg_per_sec: DEFAULT_RAINBOW_SPEED,
+            effect_params: EffectParams::default(),
+            starlight: StarlightEffect::new(),
+            reactive_ripple: ReactiveRippleEffect::new(),
             afk_enabled: default_afk_enabled(),
             afk_timeout_secs: DEFAULT_AFK_TIMEOUT_SECS,
             config_revision: 0,
@@ -317,36 +336,99 @@ impl KeyboardState {
     }
 
     pub fn set_mode(&mut self, target: LedIndex, mode: LedMode) {
-        if self.set_mode_inner(target, mode) {
+        let changed = self.set_mode_inner(target, mode);
+        let is_valid = match target {
+            LedIndex::Key(idx) => idx < self.key_modes.len(),
+            LedIndex::LightBar(idx) => idx < self.light_bar_modes.len(),
+        };
+        if changed {
+            self.render_signal.notify();
+        } else if is_valid && matches!(mode, LedMode::ReactiveRipple | LedMode::Starlight) {
+            self.config_revision = self.config_revision.saturating_add(1);
             self.render_signal.notify();
         }
     }
 
     pub fn set_mode_for_many(&mut self, targets: &[LedIndex], mode: LedMode) {
         let mut any_changed = false;
+        let mut any_valid = false;
         for &target in targets {
+            let valid = match target {
+                LedIndex::Key(idx) => idx < self.key_modes.len(),
+                LedIndex::LightBar(idx) => idx < self.light_bar_modes.len(),
+            };
+            if valid {
+                any_valid = true;
+            }
             if self.set_mode_inner(target, mode) {
                 any_changed = true;
             }
         }
         if any_changed {
             self.render_signal.notify();
+        } else if any_valid && matches!(mode, LedMode::ReactiveRipple | LedMode::Starlight) {
+            self.config_revision = self.config_revision.saturating_add(1);
+            self.render_signal.notify();
         }
     }
 
-    pub fn set_all_rainbow(&mut self) {
-        self.key_modes.fill(LedMode::Rainbow);
-        self.light_bar_modes.fill(LedMode::Rainbow);
+    pub fn set_all_mode(&mut self, mode: LedMode) {
+        self.key_modes.fill(mode);
+        self.light_bar_modes.fill(mode);
         self.config_revision = self.config_revision.saturating_add(1);
         self.render_signal.notify();
     }
 
+    pub fn set_all_rainbow(&mut self) {
+        self.set_all_mode(LedMode::Rainbow);
+    }
+
     pub fn has_any_rainbow(&self) -> bool {
-        self.key_modes.iter().any(|m| matches!(m, LedMode::Rainbow))
+        self.has_any_continuous_effect()
+    }
+
+    pub fn has_any_continuous_effect(&self) -> bool {
+        let is_continuous = |m: &LedMode| {
+            matches!(
+                m,
+                LedMode::Rainbow | LedMode::RainbowFull | LedMode::Starlight
+            )
+        };
+        self.key_modes.iter().any(is_continuous) || self.light_bar_modes.iter().any(is_continuous)
+    }
+
+    pub fn has_any_reactive_ripple(&self) -> bool {
+        self.key_modes
+            .iter()
+            .any(|m| matches!(m, LedMode::ReactiveRipple))
             || self
                 .light_bar_modes
                 .iter()
-                .any(|m| matches!(m, LedMode::Rainbow))
+                .any(|m| matches!(m, LedMode::ReactiveRipple))
+    }
+
+    pub fn has_active_ripples(&self) -> bool {
+        self.reactive_ripple.has_active_ripples()
+    }
+
+    pub fn trigger_ripple_key(&mut self, key_index: usize) {
+        let hue_seed = self.rainbow_phase;
+        self.reactive_ripple
+            .trigger_key_index(key_index, hue_seed, &self.effect_params);
+        self.render_signal.notify();
+    }
+
+    pub fn effect_params(&self) -> EffectParams {
+        self.effect_params
+    }
+
+    pub fn set_effect_params(&mut self, params: EffectParams) {
+        let clamped = params.clamped();
+        if self.effect_params != clamped {
+            self.effect_params = clamped;
+            self.config_revision = self.config_revision.saturating_add(1);
+            self.render_signal.notify();
+        }
     }
 
     pub fn mode_counts(&self) -> ModeCounts {
@@ -354,23 +436,56 @@ impl KeyboardState {
         for mode in &self.key_modes {
             match mode {
                 LedMode::Static(_, _, _) => counts.key_static += 1,
-                LedMode::Rainbow => counts.key_rainbow += 1,
+                LedMode::Rainbow
+                | LedMode::RainbowFull
+                | LedMode::Starlight
+                | LedMode::ReactiveRipple => counts.key_rainbow += 1,
             }
         }
         for mode in &self.light_bar_modes {
             match mode {
                 LedMode::Static(_, _, _) => counts.bar_static += 1,
-                LedMode::Rainbow => counts.bar_rainbow += 1,
+                LedMode::Rainbow
+                | LedMode::RainbowFull
+                | LedMode::Starlight
+                | LedMode::ReactiveRipple => counts.bar_rainbow += 1,
             }
         }
         counts
     }
 
-    pub fn advance_rainbow(&mut self, dt_secs: f32) {
-        if dt_secs > 0.0 && dt_secs.is_finite() {
-            let delta = dt_secs * self.rainbow_speed_deg_per_sec;
-            self.rainbow_phase = (self.rainbow_phase + delta).rem_euclid(360.0);
+    fn effect_context(&self) -> EffectContext {
+        EffectContext {
+            phase_deg: self.rainbow_phase,
+            time_secs: self.elapsed_secs,
+            speed_deg_per_sec: self.rainbow_speed_deg_per_sec,
         }
+    }
+
+    pub fn advance_effects(&mut self, dt_secs: f32) {
+        if dt_secs > 0.0 && dt_secs.is_finite() {
+            let clamped_dt = dt_secs.min(0.25);
+            self.elapsed_secs += clamped_dt;
+            let delta = clamped_dt * self.rainbow_speed_deg_per_sec;
+            self.rainbow_phase = (self.rainbow_phase + delta).rem_euclid(360.0);
+            let ctx = self.effect_context();
+            let params = self.effect_params;
+            if self.key_modes.iter().any(|m| matches!(m, LedMode::Starlight))
+                || self
+                    .light_bar_modes
+                    .iter()
+                    .any(|m| matches!(m, LedMode::Starlight))
+            {
+                self.starlight.tick(clamped_dt, &ctx, &params);
+            }
+            if self.reactive_ripple.has_active_ripples() || self.has_any_reactive_ripple() {
+                self.reactive_ripple.tick(clamped_dt, &ctx, &params);
+            }
+        }
+    }
+
+    pub fn advance_rainbow(&mut self, dt_secs: f32) {
+        self.advance_effects(dt_secs);
     }
 
     pub fn rainbow_speed(&self) -> f32 {
@@ -457,40 +572,27 @@ impl KeyboardState {
     }
 
     pub fn resolve_color(&self, target: LedIndex) -> RgbColor {
-        match target {
-            LedIndex::Key(idx) => {
-                let mode = self
-                    .key_modes
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(LedMode::Static(0, 0, 0));
-                match mode {
-                    LedMode::Static(r, g, b) => RgbColor::new(r, g, b),
-                    LedMode::Rainbow => {
-                        let max_x = (CANVAS_WIDTH - 1) as f32;
-                        let norm_x = KEYS
-                            .get(idx)
-                            .map(|k| k.canvas_pos.0.min(CANVAS_WIDTH - 1) as f32 / max_x)
-                            .unwrap_or(0.0);
-                        let hue = (self.rainbow_phase + norm_x * 360.0).rem_euclid(360.0);
-                        hsv_to_rgb(hue, 1.0, 1.0)
-                    }
-                }
+        let mode = self.get_mode(target).unwrap_or(LedMode::Static(0, 0, 0));
+        match mode {
+            LedMode::Static(r, g, b) => RgbColor::new(r, g, b),
+            LedMode::Rainbow => {
+                let led = led_spatial_info(target);
+                let ctx = self.effect_context();
+                sample_color_wave(led, &ctx, &self.effect_params)
             }
-            LedIndex::LightBar(idx) => {
-                let mode = self
-                    .light_bar_modes
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(LedMode::Static(0, 0, 0));
-                match mode {
-                    LedMode::Static(r, g, b) => RgbColor::new(r, g, b),
-                    LedMode::Rainbow => {
-                        let norm_x = idx as f32 / 29.0;
-                        let hue = (self.rainbow_phase + norm_x * 360.0).rem_euclid(360.0);
-                        hsv_to_rgb(hue, 1.0, 1.0)
-                    }
-                }
+            LedMode::RainbowFull => {
+                let ctx = self.effect_context();
+                sample_rainbow_full(&ctx)
+            }
+            LedMode::Starlight => {
+                let led = led_spatial_info(target);
+                let ctx = self.effect_context();
+                self.starlight.sample(led, &ctx, &self.effect_params)
+            }
+            LedMode::ReactiveRipple => {
+                let led = led_spatial_info(target);
+                let ctx = self.effect_context();
+                self.reactive_ripple.sample(led, &ctx, &self.effect_params)
             }
         }
     }
@@ -600,6 +702,7 @@ impl KeyboardState {
             rainbow_speed_deg_per_sec: self.rainbow_speed_deg_per_sec,
             afk_enabled: self.afk_enabled,
             afk_timeout_secs: self.afk_timeout_secs,
+            effect_params: self.effect_params,
             keys,
             light_bar,
         };
@@ -616,6 +719,7 @@ impl KeyboardState {
         self.set_rainbow_speed(config.rainbow_speed_deg_per_sec);
         self.set_afk_enabled(config.afk_enabled);
         self.set_afk_timeout_secs(config.afk_timeout_secs);
+        self.effect_params = config.effect_params.clamped();
 
         for entry in config.keys {
             if let Some(idx) = find_key_index_by_id(entry.id) {
@@ -688,10 +792,10 @@ mod tests {
 
     #[test]
     fn test_canvas_dimensions_match_layout() {
-        assert_eq!(CANVAS_WIDTH, 21);
+        assert_eq!(crate::layout::CANVAS_WIDTH, 21);
         assert_eq!(crate::layout::CANVAS_HEIGHT, 6);
         for key in &KEYS {
-            assert!(key.canvas_pos.0 < CANVAS_WIDTH);
+            assert!(key.canvas_pos.0 < crate::layout::CANVAS_WIDTH);
             assert!(key.canvas_pos.1 < crate::layout::CANVAS_HEIGHT);
         }
     }
@@ -901,5 +1005,119 @@ mod tests {
             path.file_name().and_then(|n| n.to_str()),
             Some(CONFIG_FILE_NAME)
         );
+    }
+
+    #[test]
+    fn test_v4_effect_params_roundtrip_and_legacy_v3_compat() {
+        use crate::effects::{RippleColorMode, StarlightLayerMode, WaveDirection};
+
+        let mut state = KeyboardState::new();
+        let mut params = state.effect_params();
+        params.direction = WaveDirection::CenterOut;
+        params.wave_width = 2.25;
+        params.starlight_bg_mode = StarlightLayerMode::ColorWave;
+        params.starlight_star_mode = StarlightLayerMode::RainbowFull;
+        params.starlight_count = 24;
+        params.starlight_fade_ms = 1800;
+        params.ripple_color_mode = RippleColorMode::Static;
+        params.ripple_color = RgbColor::new(255, 64, 128);
+        params.ripple_fade_ms = 1100;
+        params.ripple_speed = 22.5;
+        state.set_effect_params(params);
+        state.set_mode(LedIndex::Key(0), LedMode::Starlight);
+        state.set_mode(LedIndex::Key(1), LedMode::RainbowFull);
+        state.set_mode(LedIndex::LightBar(0), LedMode::ReactiveRipple);
+
+        let json = state.to_json_pretty().expect("serialize v4");
+        let mut restored = KeyboardState::new();
+        restored.load_from_json_str(&json, "v4").expect("load v4");
+        assert_eq!(restored.effect_params(), params);
+        assert_eq!(restored.get_mode(LedIndex::Key(0)), Some(LedMode::Starlight));
+        assert_eq!(restored.get_mode(LedIndex::Key(1)), Some(LedMode::RainbowFull));
+        assert_eq!(
+            restored.get_mode(LedIndex::LightBar(0)),
+            Some(LedMode::ReactiveRipple)
+        );
+
+        let v3_legacy = r#"{
+            "version": 3,
+            "language": "en",
+            "rainbow_speed_deg_per_sec": 90.0,
+            "afk_enabled": true,
+            "afk_timeout_secs": 60,
+            "keys": [{ "id": 1, "name": "A", "mode": "Rainbow" }],
+            "light_bar": []
+        }"#;
+        let mut from_v3 = KeyboardState::new();
+        from_v3.load_from_json_str(v3_legacy, "v3").expect("load v3");
+        assert_eq!(from_v3.effect_params(), EffectParams::default());
+        assert_eq!(from_v3.get_mode(LedIndex::Key(0)), Some(LedMode::Rainbow));
+    }
+
+    #[test]
+    fn test_reactive_ripple_and_starlight_always_bump_and_notify() {
+        let mut state = KeyboardState::new();
+        let signal = state.render_signal();
+
+        for mode in [LedMode::ReactiveRipple, LedMode::Starlight] {
+            // Switch from another mode via set_all_mode
+            state.set_all_mode(LedMode::Rainbow);
+            let rev_before = state.config_revision();
+            let seq_before = signal.current_seq();
+            state.set_all_mode(mode);
+            assert!(state.config_revision() > rev_before);
+            assert!(signal.current_seq() > seq_before);
+
+            // Re-applying the exact same mode via set_all_mode
+            let rev_reapply = state.config_revision();
+            let seq_reapply = signal.current_seq();
+            state.set_all_mode(mode);
+            assert!(state.config_revision() > rev_reapply);
+            assert!(signal.current_seq() > seq_reapply);
+
+            // Re-applying the exact same mode via set_mode_for_many
+            let rev_many = state.config_revision();
+            let seq_many = signal.current_seq();
+            state.set_mode_for_many(&[LedIndex::Key(0), LedIndex::LightBar(0)], mode);
+            assert!(state.config_revision() > rev_many);
+            assert!(signal.current_seq() > seq_many);
+
+            // Re-applying the exact same mode via set_mode
+            let rev_one = state.config_revision();
+            let seq_one = signal.current_seq();
+            state.set_mode(LedIndex::Key(1), mode);
+            assert!(state.config_revision() > rev_one);
+            assert!(signal.current_seq() > seq_one);
+        }
+    }
+
+    #[test]
+    fn test_reactive_ripple_all_black_snapshot_and_id_order() {
+        let mut state = KeyboardState::new();
+        state.set_all_mode(LedMode::Static(10, 20, 30));
+        let (static_keys, static_bar) = state.build_frame_snapshot();
+        let static_key_ids: Vec<u8> = static_keys.iter().map(|u| u.id).collect();
+        let static_bar_ids: Vec<u8> = static_bar.iter().map(|u| u.id).collect();
+
+        state.set_all_mode(LedMode::ReactiveRipple);
+        assert!(!state.has_any_continuous_effect());
+        assert!(state.has_any_reactive_ripple());
+        assert!(!state.has_active_ripples());
+
+        // Advancing with no active ripples must not stall or skip snapshot generation
+        state.advance_effects(0.016);
+        let (ripple_keys, ripple_bar) = state.build_frame_snapshot();
+        assert_eq!(ripple_keys.len(), KEY_COUNT);
+        assert_eq!(ripple_bar.len(), LIGHT_BAR_COUNT);
+        assert_eq!(
+            ripple_keys.iter().map(|u| u.id).collect::<Vec<_>>(),
+            static_key_ids
+        );
+        assert_eq!(
+            ripple_bar.iter().map(|u| u.id).collect::<Vec<_>>(),
+            static_bar_ids
+        );
+        assert!(ripple_keys.iter().all(|u| (u.r, u.g, u.b) == (0, 0, 0)));
+        assert!(ripple_bar.iter().all(|u| (u.r, u.g, u.b) == (0, 0, 0)));
     }
 }

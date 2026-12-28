@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod autostart;
+mod backend;
+mod effects;
 mod file_dialog;
 mod hid_backend;
 mod ipc;
@@ -22,7 +24,7 @@ use tao::window::WindowBuilder;
 use wry::http::{header, Request, Response, StatusCode};
 use wry::{WebContext, WebView, WebViewBuilder};
 
-use crate::hid_backend::HidRenderService;
+use crate::backend::RgbBackendService;
 use crate::ipc::{IpcController, IpcSideEffect};
 use crate::state::KeyboardState;
 use crate::tray::{TrayCommand, TrayService};
@@ -132,7 +134,7 @@ fn push_state(webview: &WebView, ipc: &IpcController) {
 fn perform_shutdown(
     shutdown_done: &mut bool,
     tray_service: &mut TrayService,
-    hid_service: &mut HidRenderService,
+    rgb_service: &mut RgbBackendService,
 ) {
     if *shutdown_done {
         return;
@@ -143,9 +145,9 @@ fn perform_shutdown(
     tray_service.shutdown();
     logger::info(
         "main",
-        "Arresto HidRenderService e rilascio controllo HID++ a Logitech G HUB...",
+        "Arresto RgbBackendService e rilascio illuminazione tastiera...",
     );
-    hid_service.shutdown();
+    rgb_service.shutdown();
     logger::info("main", "Chiusura pulita completata.");
 }
 
@@ -224,11 +226,11 @@ fn main() {
     }
 
     let shared_state = Arc::new(Mutex::new(initial_state));
-    logger::info("main", "Avvio HidRenderService...");
-    let mut hid_service = HidRenderService::start(Arc::clone(&shared_state));
+    logger::info("main", "Avvio RgbBackendService...");
+    let mut hid_service = RgbBackendService::start(Arc::clone(&shared_state));
     let (running_flag, exited_flag) = hid_service.signal_handles();
     win_platform::install_ctrl_c_handler(running_flag, exited_flag);
-    logger::info("main", "HidRenderService avviato.");
+    logger::info("main", "RgbBackendService avviato.");
 
     logger::info("main", "Avvio TrayService...");
     let mut tray_service = tray::TrayService::start();

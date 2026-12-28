@@ -3,6 +3,8 @@
 //! Hardware IDs, key names, SignalRGB canvas coordinates, and light bar zone
 //! IDs are transcribed verbatim from `Logitech_G316_X_98.js` (v2.0.0).
 
+use std::sync::OnceLock;
+
 pub const VENDOR_ID: u16 = 0x046D;
 pub const PRODUCT_ID: u16 = 0xC36B;
 pub const HID_INTERFACE: i32 = 2;
@@ -14,8 +16,148 @@ pub const CANVAS_WIDTH: u8 = 21;
 pub const CANVAS_HEIGHT: u8 = 6;
 pub const KEY_COUNT: usize = 97;
 pub const LIGHT_BAR_COUNT: usize = 30;
+pub const TOTAL_LED_SLOTS: usize = KEY_COUNT + LIGHT_BAR_COUNT;
 pub const UI_GRID_WIDTH: f32 = 21.25;
 pub const UI_GRID_HEIGHT: f32 = 6.25;
+
+/// Precomputed spatial metadata for a single addressable LED (key or light bar zone).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LedSpatialInfo {
+    pub slot: usize,        // 0..97 keys, 97..127 light bar zones
+    pub index: usize,       // 0..97 for keys, 0..30 for light bar zones
+    pub is_light_bar: bool,
+    pub x: f32,             // physical X in key units [0.0..=21.25]
+    pub y: f32,             // physical Y in key units [0.0..=6.25]
+    pub nx: f32,            // normalized X [0.0..=1.0]
+    pub ny: f32,            // normalized Y [0.0..=1.0]
+    pub radial_norm: f32,   // aspect-correct physical distance from center / half_diagonal [0.0..=1.0]
+}
+
+/// Unified physical keyboard and light bar matrix cached once via [`OnceLock`].
+#[derive(Debug, Clone)]
+pub struct KeyLayout {
+    pub width: f32,
+    pub height: f32,
+    pub center_x: f32,
+    pub center_y: f32,
+    pub diagonal: f32,
+    pub half_diagonal: f32,
+    pub keys: [LedSpatialInfo; KEY_COUNT],
+    pub light_bar: [LedSpatialInfo; LIGHT_BAR_COUNT],
+}
+
+impl KeyLayout {
+    fn build() -> Self {
+        let width = UI_GRID_WIDTH;
+        let height = UI_GRID_HEIGHT;
+        let center_x = width * 0.5;
+        let center_y = height * 0.5;
+        let diagonal = width.hypot(height);
+        let half_diagonal = diagonal * 0.5;
+
+        let zero = LedSpatialInfo {
+            slot: 0,
+            index: 0,
+            is_light_bar: false,
+            x: 0.0,
+            y: 0.0,
+            nx: 0.0,
+            ny: 0.0,
+            radial_norm: 0.0,
+        };
+
+        let mut keys = [zero; KEY_COUNT];
+        for (i, key) in KEYS.iter().enumerate() {
+            let (rx, ry, rw, rh) = key.ui_rect;
+            let x = rx + rw * 0.5;
+            let y = ry + rh * 0.5;
+            let nx = (x / width).clamp(0.0, 1.0);
+            let ny = (y / height).clamp(0.0, 1.0);
+            let radial_norm = ((x - center_x).hypot(y - center_y) / half_diagonal).clamp(0.0, 1.0);
+            keys[i] = LedSpatialInfo {
+                slot: i,
+                index: i,
+                is_light_bar: false,
+                x,
+                y,
+                nx,
+                ny,
+                radial_norm,
+            };
+        }
+
+        let mut light_bar = [zero; LIGHT_BAR_COUNT];
+        let denom = (LIGHT_BAR_COUNT - 1) as f32;
+        for z in 0..LIGHT_BAR_COUNT {
+            let nx = (z as f32) / denom;
+            let x = nx * width;
+            let y = height;
+            let radial_norm = ((x - center_x).hypot(y - center_y) / half_diagonal).clamp(0.0, 1.0);
+            light_bar[z] = LedSpatialInfo {
+                slot: KEY_COUNT + z,
+                index: z,
+                is_light_bar: true,
+                x,
+                y,
+                nx,
+                ny: 1.0,
+                radial_norm,
+            };
+        }
+
+        Self {
+            width,
+            height,
+            center_x,
+            center_y,
+            diagonal,
+            half_diagonal,
+            keys,
+            light_bar,
+        }
+    }
+
+    pub fn global() -> &'static KeyLayout {
+        static LAYOUT: OnceLock<KeyLayout> = OnceLock::new();
+        LAYOUT.get_or_init(Self::build)
+    }
+
+    pub fn key(&self, index: usize) -> Option<LedSpatialInfo> {
+        self.keys.get(index).copied()
+    }
+
+    pub fn light_bar_zone(&self, index: usize) -> Option<LedSpatialInfo> {
+        self.light_bar.get(index).copied()
+    }
+
+    pub fn by_slot(&self, slot: usize) -> Option<LedSpatialInfo> {
+        if slot < KEY_COUNT {
+            self.key(slot)
+        } else {
+            self.light_bar_zone(slot - KEY_COUNT)
+        }
+    }
+
+    pub fn corners(&self) -> [(f32, f32); 4] {
+        [
+            (0.0, 0.0),
+            (self.width, 0.0),
+            (0.0, self.height),
+            (self.width, self.height),
+        ]
+    }
+
+    pub fn max_corner_distance(&self, origin_x: f32, origin_y: f32) -> f32 {
+        self.corners()
+            .into_iter()
+            .map(|(cx, cy)| self.distance(origin_x, origin_y, cx, cy))
+            .fold(0.0_f32, f32::max)
+    }
+
+    pub fn distance(&self, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+        (ax - bx).hypot(ay - by)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KeyDef {
@@ -328,6 +470,90 @@ mod tests {
                 "zone {} ({}) canvas_x mismatch: got {}, expected {}",
                 zone, def.name, def.canvas_x, expected
             );
+        }
+    }
+
+    #[test]
+    fn key_layout_dimensions_and_corner_distances() {
+        let layout = KeyLayout::global();
+        let eps = 1e-4;
+        assert!((layout.width - 21.25).abs() < eps);
+        assert!((layout.height - 6.25).abs() < eps);
+        assert!((layout.center_x - 10.625).abs() < eps);
+        assert!((layout.center_y - 3.125).abs() < eps);
+        let expected_diag = 21.25_f32.hypot(6.25);
+        assert!((layout.diagonal - expected_diag).abs() < eps);
+        assert!((layout.half_diagonal - expected_diag * 0.5).abs() < eps);
+        assert_eq!(TOTAL_LED_SLOTS, 127);
+
+        let from_center = layout.max_corner_distance(layout.center_x, layout.center_y);
+        assert!((from_center - layout.half_diagonal).abs() < eps);
+
+        let from_tl = layout.max_corner_distance(0.0, 0.0);
+        assert!((from_tl - layout.diagonal).abs() < eps);
+
+        let from_br = layout.max_corner_distance(layout.width, layout.height);
+        assert!((from_br - layout.diagonal).abs() < eps);
+    }
+
+    #[test]
+    fn key_layout_bounds_and_slot_uniqueness() {
+        let layout = KeyLayout::global();
+        let mut seen = [false; TOTAL_LED_SLOTS];
+
+        for slot in 0..TOTAL_LED_SLOTS {
+            let info = layout
+                .by_slot(slot)
+                .expect("every slot in 0..TOTAL_LED_SLOTS must resolve");
+            assert_eq!(info.slot, slot);
+            assert!(!seen[slot], "duplicate slot {slot}");
+            seen[slot] = true;
+
+            assert!(info.x.is_finite() && info.y.is_finite());
+            assert!(info.nx.is_finite() && info.ny.is_finite() && info.radial_norm.is_finite());
+            assert!((0.0..=layout.width).contains(&info.x));
+            assert!((0.0..=layout.height).contains(&info.y));
+            assert!((0.0..=1.0).contains(&info.nx));
+            assert!((0.0..=1.0).contains(&info.ny));
+            assert!((0.0..=1.0).contains(&info.radial_norm));
+
+            if slot < KEY_COUNT {
+                assert!(!info.is_light_bar);
+                assert_eq!(info.index, slot);
+                assert_eq!(layout.key(info.index), Some(info));
+            } else {
+                assert!(info.is_light_bar);
+                assert_eq!(info.index, slot - KEY_COUNT);
+                assert_eq!(layout.light_bar_zone(info.index), Some(info));
+                assert!((info.y - layout.height).abs() < 1e-6);
+                assert!((info.ny - 1.0).abs() < 1e-6);
+            }
+        }
+        assert!(layout.by_slot(TOTAL_LED_SLOTS).is_none());
+        assert!(layout.key(KEY_COUNT).is_none());
+        assert!(layout.light_bar_zone(LIGHT_BAR_COUNT).is_none());
+    }
+
+    #[test]
+    fn key_layout_row_and_light_bar_ordering() {
+        let layout = KeyLayout::global();
+        let f1 = layout.key(find_key_index_by_id(0x37).unwrap()).unwrap();
+        let num1 = layout.key(find_key_index_by_id(0x1B).unwrap()).unwrap();
+        let q = layout.key(find_key_index_by_id(0x11).unwrap()).unwrap();
+        let a = layout.key(find_key_index_by_id(0x01).unwrap()).unwrap();
+        let z = layout.key(find_key_index_by_id(0x1A).unwrap()).unwrap();
+        let space = layout.key(find_key_index_by_id(0x29).unwrap()).unwrap();
+
+        assert!(f1.y < num1.y);
+        assert!(num1.y < q.y);
+        assert!(q.y < a.y);
+        assert!(a.y < z.y);
+        assert!(z.y < space.y);
+
+        assert!((layout.light_bar[0].nx - 0.0).abs() < 1e-6);
+        assert!((layout.light_bar[LIGHT_BAR_COUNT - 1].nx - 1.0).abs() < 1e-6);
+        for w in layout.light_bar.windows(2) {
+            assert!(w[0].x < w[1].x, "light bar X must be strictly increasing");
         }
     }
 }

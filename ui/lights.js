@@ -15,6 +15,109 @@
     { key: "lights.preset.off", hex: "#000000" },
   ];
 
+  const EFFECT_MODES = ["static", "rainbow", "rainbowFull", "starlight", "reactiveRipple"];
+  const WAVE_DIRECTIONS = [
+    "left_to_right",
+    "right_to_left",
+    "top_to_bottom",
+    "bottom_to_top",
+    "center_out",
+    "outside_in",
+  ];
+  const STARLIGHT_LAYER_MODES = ["static", "color_wave", "rainbow_full"];
+  const RIPPLE_COLOR_MODES = ["rainbow", "static"];
+
+  const DEFAULT_EFFECT_PARAMS = {
+    direction: "left_to_right",
+    waveWidth: 1.0,
+    starlightBgMode: "static",
+    starlightBgColor: { r: 10, g: 14, b: 28 },
+    starlightStarMode: "static",
+    starlightStarColor: { r: 0, g: 184, b: 240 },
+    starlightCount: 12,
+    starlightFadeMs: 1200,
+    rippleColorMode: "rainbow",
+    rippleColor: { r: 0, g: 184, b: 240 },
+    rippleFadeMs: 900,
+    rippleSpeed: 14.0,
+  };
+
+  function isDynamicMode(mode) {
+    if (!mode || typeof mode !== "object") return false;
+    return (
+      mode.type === "rainbow" ||
+      mode.type === "rainbowFull" ||
+      mode.type === "starlight" ||
+      mode.type === "reactiveRipple"
+    );
+  }
+
+  function modeLabel(modeType) {
+    switch (modeType) {
+      case "rainbow":
+        return t("lights.mode.rainbow");
+      case "rainbowFull":
+        return t("lights.mode.rainbowFull");
+      case "starlight":
+        return t("lights.mode.starlight");
+      case "reactiveRipple":
+        return t("lights.mode.reactiveRipple");
+      default:
+        return t("lights.mode.static");
+    }
+  }
+
+  function clampNum(v, min, max, fallback) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, n));
+  }
+
+  function normalizeColorObj(c, fallback) {
+    if (!c || typeof c !== "object") {
+      return { r: fallback.r, g: fallback.g, b: fallback.b };
+    }
+    return { r: clampByte(c.r), g: clampByte(c.g), b: clampByte(c.b) };
+  }
+
+  function cloneEffectParams(p) {
+    const src = p && typeof p === "object" ? p : {};
+    return {
+      direction: WAVE_DIRECTIONS.includes(src.direction)
+        ? src.direction
+        : DEFAULT_EFFECT_PARAMS.direction,
+      waveWidth: clampNum(src.waveWidth, 0.25, 4.0, DEFAULT_EFFECT_PARAMS.waveWidth),
+      starlightBgMode: STARLIGHT_LAYER_MODES.includes(src.starlightBgMode)
+        ? src.starlightBgMode
+        : DEFAULT_EFFECT_PARAMS.starlightBgMode,
+      starlightBgColor: normalizeColorObj(
+        src.starlightBgColor,
+        DEFAULT_EFFECT_PARAMS.starlightBgColor
+      ),
+      starlightStarMode: STARLIGHT_LAYER_MODES.includes(src.starlightStarMode)
+        ? src.starlightStarMode
+        : DEFAULT_EFFECT_PARAMS.starlightStarMode,
+      starlightStarColor: normalizeColorObj(
+        src.starlightStarColor,
+        DEFAULT_EFFECT_PARAMS.starlightStarColor
+      ),
+      starlightCount: Math.round(
+        clampNum(src.starlightCount, 1, 60, DEFAULT_EFFECT_PARAMS.starlightCount)
+      ),
+      starlightFadeMs: Math.round(
+        clampNum(src.starlightFadeMs, 200, 5000, DEFAULT_EFFECT_PARAMS.starlightFadeMs)
+      ),
+      rippleColorMode: RIPPLE_COLOR_MODES.includes(src.rippleColorMode)
+        ? src.rippleColorMode
+        : DEFAULT_EFFECT_PARAMS.rippleColorMode,
+      rippleColor: normalizeColorObj(src.rippleColor, DEFAULT_EFFECT_PARAMS.rippleColor),
+      rippleFadeMs: Math.round(
+        clampNum(src.rippleFadeMs, 200, 4000, DEFAULT_EFFECT_PARAMS.rippleFadeMs)
+      ),
+      rippleSpeed: clampNum(src.rippleSpeed, 3.0, 40.0, DEFAULT_EFFECT_PARAMS.rippleSpeed),
+    };
+  }
+
   function t(key, params) {
     if (window.G316X_I18N && typeof window.G316X_I18N.t === "function") {
       return window.G316X_I18N.t(key, params);
@@ -115,15 +218,19 @@
 
     // Local inspector state
     currentRgb: { r: 0, g: 200, b: 255 },
-    activeMode: "static", // "static" | "rainbow"
+    activeMode: "static", // "static" | "rainbow" | "rainbowFull" | "starlight" | "reactiveRipple"
+    effectParams: cloneEffectParams(DEFAULT_EFFECT_PARAMS),
+    currentSpeed: 60,
 
     // Interaction guards so 50ms pushes don't fight the user
     isDraggingColor: false,
     isDraggingRgb: false,
     isDraggingSpeed: false,
+    isDraggingParams: false,
     colorPickerFocused: false,
     lastLocalColorAt: 0,
     lastLocalSpeedAt: 0,
+    lastLocalParamsAt: 0,
 
     // Hover tracking for live tooltip updates
     hoveredTarget: null, // { kind, index, meta, el }
@@ -161,16 +268,13 @@
       tooltipSwatch: null,
       tooltipModeText: null,
       inspectorHint: null,
-      btnModeStatic: null,
-      btnModeRainbow: null,
-      btnModeRainbowLabel: null,
+      modeGrid: null,
+      modeButtons: {},
+      modeLabels: {},
+      modePreviews: {},
+      panels: {},
       staticTitleText: null,
-      rainbowTitleText: null,
-      rainbowDesc: null,
-      btnApplyRainbowLabel: null,
-      speedLabel: null,
       staticControls: null,
-      rainbowControls: null,
       colorInput: null,
       hexInput: null,
       hexLabelText: null,
@@ -180,9 +284,59 @@
       valR: null,
       valG: null,
       valB: null,
-      speedSlider: null,
-      speedBadge: null,
       presetButtons: [],
+      // Color Wave
+      waveTitleText: null,
+      waveDesc: null,
+      waveDirLabel: null,
+      waveDirSelect: null,
+      waveWidthLabel: null,
+      waveWidthSlider: null,
+      waveWidthBadge: null,
+      waveSpeedLabel: null,
+      waveSpeedSlider: null,
+      waveSpeedBadge: null,
+      waveApplySelLabel: null,
+      waveApplyAllLabel: null,
+      // Rainbow Full
+      fullTitleText: null,
+      fullDesc: null,
+      fullSpeedLabel: null,
+      fullSpeedSlider: null,
+      fullSpeedBadge: null,
+      fullApplySelLabel: null,
+      fullApplyAllLabel: null,
+      // Starlight
+      starTitleText: null,
+      starDesc: null,
+      starBgModeLabel: null,
+      starBgModeSelect: null,
+      starBgColorInput: null,
+      starStarModeLabel: null,
+      starStarModeSelect: null,
+      starStarColorInput: null,
+      starCountLabel: null,
+      starCountSlider: null,
+      starCountBadge: null,
+      starFadeLabel: null,
+      starFadeSlider: null,
+      starFadeBadge: null,
+      starApplySelLabel: null,
+      starApplyAllLabel: null,
+      // Reactive Ripple
+      rippleTitleText: null,
+      rippleDesc: null,
+      rippleColorModeLabel: null,
+      rippleColorModeSelect: null,
+      rippleColorInput: null,
+      rippleFadeLabel: null,
+      rippleFadeSlider: null,
+      rippleFadeBadge: null,
+      rippleSpeedLabel: null,
+      rippleSpeedSlider: null,
+      rippleSpeedBadge: null,
+      rippleApplySelLabel: null,
+      rippleApplyAllLabel: null,
     },
 
     // Lookup maps for O(1) patching
@@ -246,19 +400,79 @@
     return true;
   }
 
-  function sendRainbowToSelection() {
+  function sendModeToSelection(modeType) {
     cancelPendingColorSend();
     const targets = getSelectedTargets();
     if (targets.length === 0) {
       flashSelectionHint();
       return false;
     }
+    const mode =
+      modeType === "static"
+        ? {
+            type: "static",
+            r: clampByte(ui.currentRgb.r),
+            g: clampByte(ui.currentRgb.g),
+            b: clampByte(ui.currentRgb.b),
+          }
+        : { type: modeType };
     sendIpc({
       type: "setModes",
       targets,
-      mode: { type: "rainbow" },
+      mode,
     });
     return true;
+  }
+
+  function sendModeToAll(modeType) {
+    cancelPendingColorSend();
+    const mode =
+      modeType === "static"
+        ? {
+            type: "static",
+            r: clampByte(ui.currentRgb.r),
+            g: clampByte(ui.currentRgb.g),
+            b: clampByte(ui.currentRgb.b),
+          }
+        : { type: modeType };
+    sendIpc({
+      type: "setAllMode",
+      mode,
+    });
+    return true;
+  }
+
+  let pendingParamsTimer = null;
+  let pendingParamsPatch = null;
+
+  function flushEffectParamsSend() {
+    pendingParamsTimer = null;
+    if (!pendingParamsPatch) return;
+    const params = pendingParamsPatch;
+    pendingParamsPatch = null;
+    sendIpc({ type: "setEffectParams", params });
+  }
+
+  function sendEffectParams(partial, immediate) {
+    if (!partial || typeof partial !== "object") return;
+    ui.lastLocalParamsAt = Date.now();
+    Object.keys(partial).forEach((k) => {
+      ui.effectParams[k] = partial[k];
+    });
+    if (immediate) {
+      if (pendingParamsTimer) {
+        clearTimeout(pendingParamsTimer);
+        pendingParamsTimer = null;
+      }
+      const merged = Object.assign({}, pendingParamsPatch || {}, partial);
+      pendingParamsPatch = null;
+      sendIpc({ type: "setEffectParams", params: merged });
+    } else {
+      pendingParamsPatch = Object.assign({}, pendingParamsPatch || {}, partial);
+      if (!pendingParamsTimer) {
+        pendingParamsTimer = setTimeout(flushEffectParamsSend, 30);
+      }
+    }
   }
 
   let pendingSpeedTimer = null;
@@ -417,24 +631,201 @@
     ui.els.presetButtons.forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.hex === hex);
     });
+
+    if (ui.els.modeGrid) {
+      ui.els.modeGrid.style.setProperty("--preview-static-color", hex);
+      const isDark = cr === 0 && cg === 0 && cb === 0;
+      if (ui.els.modePreviews.static) {
+        ui.els.modePreviews.static.classList.toggle("is-off", isDark);
+      }
+    }
+  }
+
+  function syncEffectPreviewVars() {
+    const grid = ui.els.modeGrid;
+    if (!grid) return;
+    const ep = ui.effectParams;
+    const staticHex = rgbToHex(ui.currentRgb.r, ui.currentRgb.g, ui.currentRgb.b);
+    const starBgHex = rgbToHex(
+      ep.starlightBgColor.r,
+      ep.starlightBgColor.g,
+      ep.starlightBgColor.b
+    );
+    const starHex = rgbToHex(
+      ep.starlightStarColor.r,
+      ep.starlightStarColor.g,
+      ep.starlightStarColor.b
+    );
+    const rippleHex = rgbToHex(
+      ep.rippleColor.r,
+      ep.rippleColor.g,
+      ep.rippleColor.b
+    );
+
+    grid.style.setProperty("--preview-static-color", staticHex);
+    grid.style.setProperty("--preview-star-bg", starBgHex);
+    grid.style.setProperty("--preview-star-color", starHex);
+    grid.style.setProperty("--preview-ripple-color", rippleHex);
+    grid.dataset.direction = ep.direction;
+    grid.dataset.starMode = ep.starlightStarMode;
+    grid.dataset.starBgMode = ep.starlightBgMode;
+    grid.dataset.rippleMode = ep.rippleColorMode;
+
+    if (ui.els.modePreviews.static) {
+      const isDark = ui.currentRgb.r === 0 && ui.currentRgb.g === 0 && ui.currentRgb.b === 0;
+      ui.els.modePreviews.static.classList.toggle("is-off", isDark);
+    }
+    if (ui.els.modePreviews.rainbow) {
+      ui.els.modePreviews.rainbow.dataset.direction = ep.direction;
+    }
+    if (ui.els.modePreviews.starlight) {
+      ui.els.modePreviews.starlight.dataset.starMode = ep.starlightStarMode;
+      ui.els.modePreviews.starlight.dataset.starBgMode = ep.starlightBgMode;
+    }
+    if (ui.els.modePreviews.reactiveRipple) {
+      ui.els.modePreviews.reactiveRipple.dataset.rippleMode = ep.rippleColorMode;
+    }
   }
 
   function setActiveModeUI(mode) {
-    ui.activeMode = mode === "rainbow" ? "rainbow" : "static";
-    if (ui.els.btnModeStatic) {
-      ui.els.btnModeStatic.classList.toggle("active", ui.activeMode === "static");
-      ui.els.btnModeStatic.setAttribute("aria-pressed", String(ui.activeMode === "static"));
+    const next = EFFECT_MODES.includes(mode) ? mode : "static";
+    ui.activeMode = next;
+    EFFECT_MODES.forEach((m) => {
+      const btn = ui.els.modeButtons[m];
+      if (btn) {
+        const isActive = m === next;
+        btn.classList.toggle("active", isActive);
+        btn.setAttribute("aria-pressed", String(isActive));
+      }
+      const panel = ui.els.panels[m];
+      if (panel) {
+        panel.classList.toggle("is-hidden", m !== next);
+      }
+    });
+  }
+
+  function syncSpeedControls(speed) {
+    const rounded = Math.round(Math.max(5, Math.min(360, Number(speed) || 5)));
+    ui.currentSpeed = rounded;
+    const pairs = [
+      { slider: ui.els.waveSpeedSlider, badge: ui.els.waveSpeedBadge },
+      { slider: ui.els.fullSpeedSlider, badge: ui.els.fullSpeedBadge },
+    ];
+    pairs.forEach(({ slider, badge }) => {
+      if (slider && slider.value !== String(rounded)) {
+        slider.value = String(rounded);
+        syncSliderFill(slider);
+      }
+      if (badge) {
+        badge.textContent = rounded + " °/s";
+      }
+    });
+  }
+
+  function syncEffectParamControls(params) {
+    const p = cloneEffectParams(params);
+    ui.effectParams = p;
+
+    if (ui.els.waveDirSelect && ui.els.waveDirSelect.value !== p.direction) {
+      ui.els.waveDirSelect.value = p.direction;
     }
-    if (ui.els.btnModeRainbow) {
-      ui.els.btnModeRainbow.classList.toggle("active", ui.activeMode === "rainbow");
-      ui.els.btnModeRainbow.setAttribute("aria-pressed", String(ui.activeMode === "rainbow"));
+    if (ui.els.waveWidthSlider) {
+      const wStr = p.waveWidth.toFixed(2);
+      if (ui.els.waveWidthSlider.value !== wStr) {
+        ui.els.waveWidthSlider.value = wStr;
+        syncSliderFill(ui.els.waveWidthSlider);
+      }
     }
-    if (ui.els.staticControls) {
-      ui.els.staticControls.classList.toggle("is-dimmed", ui.activeMode !== "static");
+    if (ui.els.waveWidthBadge) {
+      ui.els.waveWidthBadge.textContent = p.waveWidth.toFixed(2) + "×";
     }
-    if (ui.els.rainbowControls) {
-      ui.els.rainbowControls.classList.toggle("is-active", ui.activeMode === "rainbow");
+
+    if (ui.els.starBgModeSelect && ui.els.starBgModeSelect.value !== p.starlightBgMode) {
+      ui.els.starBgModeSelect.value = p.starlightBgMode;
     }
+    if (ui.els.starBgColorInput) {
+      const bgHex = rgbToHex(
+        p.starlightBgColor.r,
+        p.starlightBgColor.g,
+        p.starlightBgColor.b
+      );
+      if (ui.els.starBgColorInput.value.toUpperCase() !== bgHex) {
+        ui.els.starBgColorInput.value = bgHex;
+      }
+      ui.els.starBgColorInput.classList.toggle("is-hidden", p.starlightBgMode !== "static");
+    }
+
+    if (ui.els.starStarModeSelect && ui.els.starStarModeSelect.value !== p.starlightStarMode) {
+      ui.els.starStarModeSelect.value = p.starlightStarMode;
+    }
+    if (ui.els.starStarColorInput) {
+      const starHex = rgbToHex(
+        p.starlightStarColor.r,
+        p.starlightStarColor.g,
+        p.starlightStarColor.b
+      );
+      if (ui.els.starStarColorInput.value.toUpperCase() !== starHex) {
+        ui.els.starStarColorInput.value = starHex;
+      }
+      ui.els.starStarColorInput.classList.toggle("is-hidden", p.starlightStarMode !== "static");
+    }
+
+    if (ui.els.starCountSlider) {
+      const cStr = String(p.starlightCount);
+      if (ui.els.starCountSlider.value !== cStr) {
+        ui.els.starCountSlider.value = cStr;
+        syncSliderFill(ui.els.starCountSlider);
+      }
+    }
+    if (ui.els.starCountBadge) {
+      ui.els.starCountBadge.textContent = String(p.starlightCount);
+    }
+
+    if (ui.els.starFadeSlider) {
+      const fStr = String(p.starlightFadeMs);
+      if (ui.els.starFadeSlider.value !== fStr) {
+        ui.els.starFadeSlider.value = fStr;
+        syncSliderFill(ui.els.starFadeSlider);
+      }
+    }
+    if (ui.els.starFadeBadge) {
+      ui.els.starFadeBadge.textContent = p.starlightFadeMs + " ms";
+    }
+
+    if (ui.els.rippleColorModeSelect && ui.els.rippleColorModeSelect.value !== p.rippleColorMode) {
+      ui.els.rippleColorModeSelect.value = p.rippleColorMode;
+    }
+    if (ui.els.rippleColorInput) {
+      const rHex = rgbToHex(p.rippleColor.r, p.rippleColor.g, p.rippleColor.b);
+      if (ui.els.rippleColorInput.value.toUpperCase() !== rHex) {
+        ui.els.rippleColorInput.value = rHex;
+      }
+      ui.els.rippleColorInput.classList.toggle("is-hidden", p.rippleColorMode !== "static");
+    }
+
+    if (ui.els.rippleFadeSlider) {
+      const rfStr = String(p.rippleFadeMs);
+      if (ui.els.rippleFadeSlider.value !== rfStr) {
+        ui.els.rippleFadeSlider.value = rfStr;
+        syncSliderFill(ui.els.rippleFadeSlider);
+      }
+    }
+    if (ui.els.rippleFadeBadge) {
+      ui.els.rippleFadeBadge.textContent = p.rippleFadeMs + " ms";
+    }
+
+    if (ui.els.rippleSpeedSlider) {
+      const rsStr = p.rippleSpeed.toFixed(1);
+      if (ui.els.rippleSpeedSlider.value !== rsStr) {
+        ui.els.rippleSpeedSlider.value = rsStr;
+        syncSliderFill(ui.els.rippleSpeedSlider);
+      }
+    }
+    if (ui.els.rippleSpeedBadge) {
+      ui.els.rippleSpeedBadge.textContent = p.rippleSpeed.toFixed(1) + " u/s";
+    }
+
+    syncEffectPreviewVars();
   }
 
   function syncInspectorFromSelection() {
@@ -449,14 +840,16 @@
       now - ui.lastLocalColorAt < 450;
 
     let staticCount = 0;
-    let rainbowCount = 0;
+    const dynamicCounts = {};
+    let dynamicTotal = 0;
     let firstStaticRgb = null;
 
     ui.selected.forEach((k) => {
-      const t = parseTargetKey(k);
-      const m = getModeForTarget(state, t.kind, t.index);
-      if (m && m.type === "rainbow") {
-        rainbowCount++;
+      const target = parseTargetKey(k);
+      const m = getModeForTarget(state, target.kind, target.index);
+      if (isDynamicMode(m)) {
+        dynamicTotal++;
+        dynamicCounts[m.type] = (dynamicCounts[m.type] || 0) + 1;
       } else if (m && m.type === "static") {
         staticCount++;
         if (!firstStaticRgb) {
@@ -466,8 +859,16 @@
     });
 
     if (!busyColor) {
-      if (rainbowCount > 0 && staticCount === 0) {
-        setActiveModeUI("rainbow");
+      if (dynamicTotal > 0 && staticCount === 0) {
+        let dominant = "rainbow";
+        let maxCount = 0;
+        Object.keys(dynamicCounts).forEach((mType) => {
+          if (dynamicCounts[mType] > maxCount) {
+            maxCount = dynamicCounts[mType];
+            dominant = mType;
+          }
+        });
+        setActiveModeUI(dominant);
       } else if (staticCount > 0) {
         setActiveModeUI("static");
         if (firstStaticRgb) {
@@ -483,18 +884,16 @@
     const mode = getModeForTarget(ui.lastState, kind, index);
     const liveColor = getColorForTarget(ui.lastState, kind, index);
 
-    let modeText = "Static #000000";
-    let isRb = false;
     let swatchHex = rgbToHex(liveColor[0], liveColor[1], liveColor[2]);
+    let isDyn = false;
+    let modeText = modeLabel("static") + " " + swatchHex;
 
-    if (mode && mode.type === "rainbow") {
-      modeText = "Rainbow · " + swatchHex;
-      isRb = true;
+    if (isDynamicMode(mode)) {
+      modeText = modeLabel(mode.type) + " · " + swatchHex;
+      isDyn = true;
     } else if (mode && mode.type === "static") {
       swatchHex = rgbToHex(mode.r, mode.g, mode.b);
-      modeText = "Static " + swatchHex;
-    } else {
-      modeText = "Static " + swatchHex;
+      modeText = modeLabel("static") + " " + swatchHex;
     }
 
     ui.els.tooltipName.textContent =
@@ -506,8 +905,8 @@
     ui.els.tooltipModeText.textContent = modeText;
 
     if (ui.els.tooltipSwatch) {
-      ui.els.tooltipSwatch.classList.toggle("rainbow-bg", isRb);
-      ui.els.tooltipSwatch.style.backgroundColor = isRb ? "" : swatchHex;
+      ui.els.tooltipSwatch.classList.toggle("rainbow-bg", isDyn);
+      ui.els.tooltipSwatch.style.backgroundColor = isDyn ? "" : swatchHex;
     }
   }
 
@@ -787,7 +1186,7 @@
       cancelPendingColorSend();
       ui.lastLocalColorAt = Date.now();
       setActiveModeUI("rainbow");
-      sendIpc({ type: "setAllRainbow" });
+      sendIpc({ type: "setAllMode", mode: { type: "rainbow" } });
     });
     ui.els.btnRainbowAll = btnRainbowAll;
     ui.els.btnRainbowAllLabel = btnRainbowAllLabel;
@@ -1025,52 +1424,302 @@
     return shell;
   }
 
+  function buildSpeedField(ariaKey) {
+    const field = elCreate("div", "effect-field");
+    const head = elCreate("div", "effect-field-head");
+    const label = elCreate("span", "effect-field-label", t("lights.rainbow.speed"));
+    const badge = elCreate("span", "speed-badge", ui.currentSpeed + " °/s");
+    head.appendChild(label);
+    head.appendChild(badge);
+
+    const slider = document.createElement("input");
+    slider.type = "range";
+    slider.min = "5";
+    slider.max = "360";
+    slider.step = "1";
+    slider.value = String(ui.currentSpeed);
+    slider.className = "speed-range";
+    slider.setAttribute("aria-label", t(ariaKey));
+    syncSliderFill(slider);
+
+    slider.addEventListener("pointerdown", () => {
+      ui.isDraggingSpeed = true;
+    });
+    slider.addEventListener("pointerup", () => {
+      ui.isDraggingSpeed = false;
+    });
+    slider.addEventListener("pointercancel", () => {
+      ui.isDraggingSpeed = false;
+    });
+    slider.addEventListener("blur", () => {
+      ui.isDraggingSpeed = false;
+    });
+    slider.addEventListener("input", () => {
+      const val = Number(slider.value);
+      ui.lastLocalSpeedAt = Date.now();
+      syncSpeedControls(val);
+      sendRainbowSpeed(val, false);
+    });
+    slider.addEventListener("change", () => {
+      ui.isDraggingSpeed = false;
+      const val = Number(slider.value);
+      ui.lastLocalSpeedAt = Date.now();
+      syncSpeedControls(val);
+      sendRainbowSpeed(val, true);
+    });
+
+    const bounds = elCreate("div", "range-bounds");
+    bounds.appendChild(elCreate("span", "", "5 °/s"));
+    bounds.appendChild(elCreate("span", "", "360 °/s"));
+
+    field.appendChild(head);
+    field.appendChild(slider);
+    field.appendChild(bounds);
+    return { field, label, badge, slider };
+  }
+
+  function buildParamSliderField(opts) {
+    const field = elCreate("div", "effect-field");
+    const head = elCreate("div", "effect-field-head");
+    const label = elCreate("span", "effect-field-label", t(opts.labelKey));
+    const badge = elCreate("span", "speed-badge", opts.format(opts.value));
+    head.appendChild(label);
+    head.appendChild(badge);
+
+    const slider = document.createElement("input");
+    slider.type = "range";
+    slider.min = String(opts.min);
+    slider.max = String(opts.max);
+    slider.step = String(opts.step);
+    slider.value = String(opts.value);
+    slider.className = "speed-range";
+    slider.setAttribute("aria-label", t(opts.ariaKey));
+    syncSliderFill(slider);
+
+    const emit = (immediate) => {
+      const raw = Number(slider.value);
+      const val = opts.parse ? opts.parse(raw) : raw;
+      badge.textContent = opts.format(val);
+      syncSliderFill(slider);
+      const patch = {};
+      patch[opts.paramKey] = val;
+      sendEffectParams(patch, immediate);
+    };
+
+    slider.addEventListener("pointerdown", () => {
+      ui.isDraggingParams = true;
+    });
+    slider.addEventListener("pointerup", () => {
+      ui.isDraggingParams = false;
+    });
+    slider.addEventListener("pointercancel", () => {
+      ui.isDraggingParams = false;
+    });
+    slider.addEventListener("blur", () => {
+      ui.isDraggingParams = false;
+    });
+    slider.addEventListener("input", () => {
+      emit(false);
+    });
+    slider.addEventListener("change", () => {
+      ui.isDraggingParams = false;
+      emit(true);
+    });
+
+    const bounds = elCreate("div", "range-bounds");
+    bounds.appendChild(elCreate("span", "", opts.format(opts.min)));
+    bounds.appendChild(elCreate("span", "", opts.format(opts.max)));
+
+    field.appendChild(head);
+    field.appendChild(slider);
+    field.appendChild(bounds);
+    return { field, label, badge, slider };
+  }
+
+  function buildEffectActions(modeType) {
+    const row = elCreate("div", "effect-actions");
+
+    const btnSel = elCreate("button", "btn btn-apply-rainbow");
+    btnSel.type = "button";
+    btnSel.appendChild(elCreate("span", "spectral-dot"));
+    const selLabel = elCreate("span", "", t("lights.effect.applySelection"));
+    btnSel.appendChild(selLabel);
+    btnSel.addEventListener("click", () => {
+      setActiveModeUI(modeType);
+      ui.lastLocalColorAt = Date.now();
+      sendModeToSelection(modeType);
+    });
+
+    const btnAll = elCreate("button", "btn btn-secondary");
+    btnAll.type = "button";
+    const allLabel = elCreate("span", "", t("lights.effect.applyAll"));
+    btnAll.appendChild(allLabel);
+    btnAll.addEventListener("click", () => {
+      setActiveModeUI(modeType);
+      ui.lastLocalColorAt = Date.now();
+      sendModeToAll(modeType);
+    });
+
+    row.appendChild(btnSel);
+    row.appendChild(btnAll);
+    return { row, selLabel, allLabel };
+  }
+
+  function buildInlineColorInput(paramKey, initialColor, ariaKey) {
+    const input = document.createElement("input");
+    input.type = "color";
+    input.className = "effect-inline-color";
+    input.value = rgbToHex(initialColor.r, initialColor.g, initialColor.b);
+    input.setAttribute("aria-label", t(ariaKey));
+
+    const emit = (immediate) => {
+      const rgb = hexToRgb(input.value);
+      if (!rgb) return;
+      const patch = {};
+      patch[paramKey] = { r: rgb.r, g: rgb.g, b: rgb.b };
+      sendEffectParams(patch, immediate);
+      syncEffectPreviewVars();
+    };
+
+    input.addEventListener("pointerdown", () => {
+      ui.isDraggingParams = true;
+    });
+    input.addEventListener("focus", () => {
+      ui.colorPickerFocused = true;
+    });
+    input.addEventListener("blur", () => {
+      ui.colorPickerFocused = false;
+      ui.isDraggingParams = false;
+    });
+    input.addEventListener("input", () => {
+      ui.isDraggingParams = true;
+      emit(false);
+    });
+    input.addEventListener("change", () => {
+      ui.isDraggingParams = false;
+      emit(true);
+    });
+
+    return input;
+  }
+
+  function populateSelectOptions(select, options) {
+    options.forEach((opt) => {
+      const optionEl = document.createElement("option");
+      optionEl.value = opt.value;
+      optionEl.textContent = t(opt.key);
+      optionEl.dataset.i18nKey = opt.key;
+      select.appendChild(optionEl);
+    });
+  }
+
+  function updateSelectOptionTranslations(select) {
+    if (!select) return;
+    for (let i = 0; i < select.options.length; i++) {
+      const opt = select.options[i];
+      if (opt.dataset && opt.dataset.i18nKey) {
+        opt.textContent = t(opt.dataset.i18nKey);
+      }
+    }
+  }
+
+  const ICON_CHECK = [
+    { tag: "polyline", points: "3.5,8.5 6.8,11.6 12.5,4.8" },
+  ];
+
+  function buildEffectPreview(modeType) {
+    const preview = elCreate("div", "effect-card-preview");
+    preview.dataset.preview = modeType;
+    preview.setAttribute("aria-hidden", "true");
+
+    if (modeType === "static") {
+      preview.appendChild(elCreate("span", "effect-static-fill"));
+    } else if (modeType === "rainbow") {
+      const layer = elCreate("span", "effect-wave-layer");
+      const ringA = elCreate("span", "effect-wave-ring effect-wave-ring-a");
+      const ringB = elCreate("span", "effect-wave-ring effect-wave-ring-b");
+      preview.appendChild(layer);
+      preview.appendChild(ringA);
+      preview.appendChild(ringB);
+    } else if (modeType === "rainbowFull") {
+      preview.appendChild(elCreate("span", "effect-full-layer"));
+    } else if (modeType === "starlight") {
+      preview.appendChild(elCreate("span", "effect-star-bg"));
+      for (let i = 1; i <= 6; i++) {
+        preview.appendChild(elCreate("span", "effect-star effect-star-" + i));
+      }
+    } else if (modeType === "reactiveRipple") {
+      preview.appendChild(elCreate("span", "effect-ripple-ring effect-ripple-ring-1"));
+      preview.appendChild(elCreate("span", "effect-ripple-ring effect-ripple-ring-2"));
+    }
+
+    return preview;
+  }
+
   function buildInspectorPanel() {
     const panel = elCreate("div", "inspector-panel");
+    const ep = ui.effectParams;
 
-    // Top row: hint + mode toggles
+    // Top row: selection context hint
     const top = elCreate("div", "inspector-header");
     const hint = elCreate("div", "inspector-hint is-empty", t("lights.inspector.empty"));
     ui.els.inspectorHint = hint;
-
-    const modeGroup = elCreate("div", "mode-toggle-group");
-    const btnStatic = elCreate("button", "mode-toggle-btn active", t("lights.mode.static"));
-    btnStatic.type = "button";
-    btnStatic.setAttribute("aria-pressed", "true");
-    btnStatic.addEventListener("click", () => {
-      setActiveModeUI("static");
-      ui.lastLocalColorAt = Date.now();
-      sendStaticToSelection(ui.currentRgb.r, ui.currentRgb.g, ui.currentRgb.b, true);
-    });
-
-    const btnRainbow = elCreate("button", "mode-toggle-btn");
-    btnRainbow.type = "button";
-    btnRainbow.setAttribute("aria-pressed", "false");
-    btnRainbow.appendChild(elCreate("span", "spectral-dot"));
-    const btnModeRainbowLabel = elCreate("span", "", t("lights.mode.rainbow"));
-    btnRainbow.appendChild(btnModeRainbowLabel);
-    btnRainbow.addEventListener("click", () => {
-      setActiveModeUI("rainbow");
-      ui.lastLocalColorAt = Date.now();
-      sendRainbowToSelection();
-    });
-
-    ui.els.btnModeStatic = btnStatic;
-    ui.els.btnModeRainbow = btnRainbow;
-    ui.els.btnModeRainbowLabel = btnModeRainbowLabel;
-    modeGroup.appendChild(btnStatic);
-    modeGroup.appendChild(btnRainbow);
-
     top.appendChild(hint);
-    top.appendChild(modeGroup);
     panel.appendChild(top);
 
-    // Body grid: Static Controls + Rainbow Controls
+    // 5-card visual effect gallery
+    const modeGroup = elCreate("div", "effect-style-grid");
+    modeGroup.setAttribute("role", "group");
+    ui.els.modeGrid = modeGroup;
+    ui.els.modeButtons = {};
+    ui.els.modeLabels = {};
+    ui.els.modePreviews = {};
+    ui.els.panels = {};
+
+    EFFECT_MODES.forEach((mType) => {
+      const isActive = mType === ui.activeMode;
+      const btn = elCreate("button", "effect-card" + (isActive ? " active" : ""));
+      btn.type = "button";
+      btn.dataset.mode = mType;
+      btn.setAttribute("aria-pressed", String(isActive));
+
+      const preview = buildEffectPreview(mType);
+      ui.els.modePreviews[mType] = preview;
+
+      const footer = elCreate("span", "effect-card-footer");
+      const lbl = elCreate("span", "effect-card-label", modeLabel(mType));
+      const check = elCreate("span", "effect-card-check");
+      check.setAttribute("aria-hidden", "true");
+      check.appendChild(makeIcon(ICON_CHECK, 10, 2.6));
+      footer.appendChild(lbl);
+      footer.appendChild(check);
+
+      btn.appendChild(preview);
+      btn.appendChild(footer);
+
+      btn.addEventListener("click", () => {
+        setActiveModeUI(mType);
+        if (ui.selected.size > 0) {
+          ui.lastLocalColorAt = Date.now();
+          sendModeToSelection(mType);
+        }
+      });
+
+      ui.els.modeButtons[mType] = btn;
+      ui.els.modeLabels[mType] = lbl;
+      modeGroup.appendChild(btn);
+    });
+
+    panel.appendChild(modeGroup);
+    syncEffectPreviewVars();
+
+    // Body: contextual panel only (one visible at a time)
     const body = elCreate("div", "inspector-body");
 
-    // --- Static controls ---
+    // --- 1. Static panel ---
     const staticBox = elCreate("div", "static-controls");
     ui.els.staticControls = staticBox;
+    ui.els.panels.static = staticBox;
 
     const staticTitle = elCreate("div", "inspector-section-title");
     staticTitle.appendChild(makeIcon(ICON_PALETTE, 13, 1.7));
@@ -1278,96 +1927,317 @@
       presetsWrap.appendChild(btn);
     });
     staticBox.appendChild(presetsWrap);
-
-    // --- Rainbow controls ---
-    const rainbowBox = elCreate("div", "rainbow-controls");
-    ui.els.rainbowControls = rainbowBox;
-
-    const rainbowTitle = elCreate("div", "inspector-section-title");
-    rainbowTitle.appendChild(elCreate("span", "spectral-dot"));
-    const rainbowTitleText = elCreate("span", "", t("lights.rainbow.title"));
-    rainbowTitle.appendChild(rainbowTitleText);
-    ui.els.rainbowTitleText = rainbowTitleText;
-    rainbowBox.appendChild(rainbowTitle);
-
-    const rainbowDesc = elCreate("p", "rainbow-desc", t("lights.rainbow.desc"));
-    ui.els.rainbowDesc = rainbowDesc;
-    rainbowBox.appendChild(rainbowDesc);
-
-    const btnApplyRainbow = elCreate("button", "btn btn-apply-rainbow");
-    btnApplyRainbow.type = "button";
-    btnApplyRainbow.appendChild(elCreate("span", "spectral-dot"));
-    const btnApplyRainbowLabel = elCreate("span", "", t("lights.rainbow.apply"));
-    btnApplyRainbow.appendChild(btnApplyRainbowLabel);
-    ui.els.btnApplyRainbowLabel = btnApplyRainbowLabel;
-    btnApplyRainbow.addEventListener("click", () => {
-      setActiveModeUI("rainbow");
-      ui.lastLocalColorAt = Date.now();
-      sendRainbowToSelection();
-    });
-    rainbowBox.appendChild(btnApplyRainbow);
-
-    const speedWrap = elCreate("div", "speed-control");
-    const speedHead = elCreate("div", "speed-header");
-    const speedLbl = elCreate("span", "speed-label", t("lights.rainbow.speed"));
-    ui.els.speedLabel = speedLbl;
-    const speedBadge = elCreate("span", "speed-badge", "60 °/s");
-    ui.els.speedBadge = speedBadge;
-    speedHead.appendChild(speedLbl);
-    speedHead.appendChild(speedBadge);
-
-    const speedSlider = document.createElement("input");
-    speedSlider.type = "range";
-    speedSlider.min = "5";
-    speedSlider.max = "360";
-    speedSlider.step = "1";
-    speedSlider.value = "60";
-    speedSlider.className = "speed-range";
-    speedSlider.setAttribute("aria-label", t("lights.rainbow.speedAria"));
-    syncSliderFill(speedSlider);
-    ui.els.speedSlider = speedSlider;
-
-    speedSlider.addEventListener("pointerdown", () => {
-      ui.isDraggingSpeed = true;
-    });
-    speedSlider.addEventListener("pointerup", () => {
-      ui.isDraggingSpeed = false;
-    });
-    speedSlider.addEventListener("pointercancel", () => {
-      ui.isDraggingSpeed = false;
-    });
-    speedSlider.addEventListener("blur", () => {
-      ui.isDraggingSpeed = false;
-    });
-    speedSlider.addEventListener("input", () => {
-      const val = Number(speedSlider.value);
-      ui.lastLocalSpeedAt = Date.now();
-      speedBadge.textContent = Math.round(val) + " °/s";
-      syncSliderFill(speedSlider);
-      sendRainbowSpeed(val, false);
-    });
-    speedSlider.addEventListener("change", () => {
-      ui.isDraggingSpeed = false;
-      const val = Number(speedSlider.value);
-      ui.lastLocalSpeedAt = Date.now();
-      speedBadge.textContent = Math.round(val) + " °/s";
-      syncSliderFill(speedSlider);
-      sendRainbowSpeed(val, true);
-    });
-
-    const speedBounds = elCreate("div", "range-bounds");
-    speedBounds.appendChild(elCreate("span", "", "5 °/s"));
-    speedBounds.appendChild(elCreate("span", "", "360 °/s"));
-
-    speedWrap.appendChild(speedHead);
-    speedWrap.appendChild(speedSlider);
-    speedWrap.appendChild(speedBounds);
-    rainbowBox.appendChild(speedWrap);
-
     body.appendChild(staticBox);
-    body.appendChild(rainbowBox);
-    panel.appendChild(body);
 
+    // --- 2. Color Wave (rainbow) panel ---
+    const waveBox = elCreate("div", "effect-panel is-hidden");
+    ui.els.panels.rainbow = waveBox;
+
+    const waveTitle = elCreate("div", "inspector-section-title");
+    waveTitle.appendChild(elCreate("span", "spectral-dot"));
+    const waveTitleText = elCreate("span", "", t("lights.rainbow.title"));
+    waveTitle.appendChild(waveTitleText);
+    ui.els.waveTitleText = waveTitleText;
+    waveBox.appendChild(waveTitle);
+
+    const waveDesc = elCreate("p", "rainbow-desc", t("lights.rainbow.desc"));
+    ui.els.waveDesc = waveDesc;
+    waveBox.appendChild(waveDesc);
+
+    const waveGrid = elCreate("div", "effect-grid");
+
+    // Direction select
+    const waveDirField = elCreate("div", "effect-field");
+    const waveDirLabel = elCreate("label", "effect-field-label", t("lights.wave.direction"));
+    const waveDirSelect = document.createElement("select");
+    waveDirSelect.className = "effect-select";
+    populateSelectOptions(
+      waveDirSelect,
+      WAVE_DIRECTIONS.map((d) => ({ value: d, key: "lights.wave.dir." + d }))
+    );
+    waveDirSelect.value = ep.direction;
+    waveDirSelect.addEventListener("change", () => {
+      sendEffectParams({ direction: waveDirSelect.value }, true);
+      syncEffectPreviewVars();
+    });
+    waveDirField.appendChild(waveDirLabel);
+    waveDirField.appendChild(waveDirSelect);
+    ui.els.waveDirLabel = waveDirLabel;
+    ui.els.waveDirSelect = waveDirSelect;
+    waveGrid.appendChild(waveDirField);
+
+    // Wave width slider
+    const waveWidthCtrl = buildParamSliderField({
+      paramKey: "waveWidth",
+      labelKey: "lights.wave.width",
+      ariaKey: "lights.wave.widthAria",
+      min: 0.25,
+      max: 4.0,
+      step: 0.05,
+      value: ep.waveWidth,
+      format: (v) => Number(v).toFixed(2) + "×",
+      parse: (v) => Math.round(v * 100) / 100,
+    });
+    ui.els.waveWidthLabel = waveWidthCtrl.label;
+    ui.els.waveWidthSlider = waveWidthCtrl.slider;
+    ui.els.waveWidthBadge = waveWidthCtrl.badge;
+    waveGrid.appendChild(waveWidthCtrl.field);
+
+    // Global speed slider
+    const waveSpeedCtrl = buildSpeedField("lights.rainbow.speedAria");
+    ui.els.waveSpeedLabel = waveSpeedCtrl.label;
+    ui.els.waveSpeedSlider = waveSpeedCtrl.slider;
+    ui.els.waveSpeedBadge = waveSpeedCtrl.badge;
+    waveGrid.appendChild(waveSpeedCtrl.field);
+
+    waveBox.appendChild(waveGrid);
+    const waveActions = buildEffectActions("rainbow");
+    ui.els.waveApplySelLabel = waveActions.selLabel;
+    ui.els.waveApplyAllLabel = waveActions.allLabel;
+    waveBox.appendChild(waveActions.row);
+    body.appendChild(waveBox);
+
+    // --- 3. Rainbow Full panel ---
+    const fullBox = elCreate("div", "effect-panel is-hidden");
+    ui.els.panels.rainbowFull = fullBox;
+
+    const fullTitle = elCreate("div", "inspector-section-title");
+    fullTitle.appendChild(elCreate("span", "spectral-dot"));
+    const fullTitleText = elCreate("span", "", t("lights.rainbowFull.title"));
+    fullTitle.appendChild(fullTitleText);
+    ui.els.fullTitleText = fullTitleText;
+    fullBox.appendChild(fullTitle);
+
+    const fullDesc = elCreate("p", "rainbow-desc", t("lights.rainbowFull.desc"));
+    ui.els.fullDesc = fullDesc;
+    fullBox.appendChild(fullDesc);
+
+    const fullSpeedCtrl = buildSpeedField("lights.rainbow.speedAria");
+    ui.els.fullSpeedLabel = fullSpeedCtrl.label;
+    ui.els.fullSpeedSlider = fullSpeedCtrl.slider;
+    ui.els.fullSpeedBadge = fullSpeedCtrl.badge;
+    fullBox.appendChild(fullSpeedCtrl.field);
+
+    const fullActions = buildEffectActions("rainbowFull");
+    ui.els.fullApplySelLabel = fullActions.selLabel;
+    ui.els.fullApplyAllLabel = fullActions.allLabel;
+    fullBox.appendChild(fullActions.row);
+    body.appendChild(fullBox);
+
+    // --- 4. Starlight panel ---
+    const starBox = elCreate("div", "effect-panel is-hidden");
+    ui.els.panels.starlight = starBox;
+
+    const starTitle = elCreate("div", "inspector-section-title");
+    starTitle.appendChild(elCreate("span", "spectral-dot"));
+    const starTitleText = elCreate("span", "", t("lights.starlight.title"));
+    starTitle.appendChild(starTitleText);
+    ui.els.starTitleText = starTitleText;
+    starBox.appendChild(starTitle);
+
+    const starDesc = elCreate("p", "rainbow-desc", t("lights.starlight.desc"));
+    ui.els.starDesc = starDesc;
+    starBox.appendChild(starDesc);
+
+    const starGrid = elCreate("div", "effect-grid");
+
+    // Background mode + conditional color
+    const bgField = elCreate("div", "effect-field");
+    const bgLabel = elCreate("label", "effect-field-label", t("lights.starlight.bgMode"));
+    const bgRow = elCreate("div", "effect-field-row");
+    const bgSelect = document.createElement("select");
+    bgSelect.className = "effect-select";
+    populateSelectOptions(
+      bgSelect,
+      STARLIGHT_LAYER_MODES.map((m) => ({ value: m, key: "lights.starlight.layerMode." + m }))
+    );
+    bgSelect.value = ep.starlightBgMode;
+    const bgColorInput = buildInlineColorInput(
+      "starlightBgColor",
+      ep.starlightBgColor,
+      "lights.starlight.bgColorAria"
+    );
+    bgColorInput.classList.toggle("is-hidden", ep.starlightBgMode !== "static");
+    bgSelect.addEventListener("change", () => {
+      const next = bgSelect.value;
+      bgColorInput.classList.toggle("is-hidden", next !== "static");
+      sendEffectParams({ starlightBgMode: next }, true);
+      syncEffectPreviewVars();
+    });
+    bgRow.appendChild(bgSelect);
+    bgRow.appendChild(bgColorInput);
+    bgField.appendChild(bgLabel);
+    bgField.appendChild(bgRow);
+    ui.els.starBgModeLabel = bgLabel;
+    ui.els.starBgModeSelect = bgSelect;
+    ui.els.starBgColorInput = bgColorInput;
+    starGrid.appendChild(bgField);
+
+    // Star mode + conditional color
+    const stField = elCreate("div", "effect-field");
+    const stLabel = elCreate("label", "effect-field-label", t("lights.starlight.starMode"));
+    const stRow = elCreate("div", "effect-field-row");
+    const stSelect = document.createElement("select");
+    stSelect.className = "effect-select";
+    populateSelectOptions(
+      stSelect,
+      STARLIGHT_LAYER_MODES.map((m) => ({ value: m, key: "lights.starlight.layerMode." + m }))
+    );
+    stSelect.value = ep.starlightStarMode;
+    const stColorInput = buildInlineColorInput(
+      "starlightStarColor",
+      ep.starlightStarColor,
+      "lights.starlight.starColorAria"
+    );
+    stColorInput.classList.toggle("is-hidden", ep.starlightStarMode !== "static");
+    stSelect.addEventListener("change", () => {
+      const next = stSelect.value;
+      stColorInput.classList.toggle("is-hidden", next !== "static");
+      sendEffectParams({ starlightStarMode: next }, true);
+      syncEffectPreviewVars();
+    });
+    stRow.appendChild(stSelect);
+    stRow.appendChild(stColorInput);
+    stField.appendChild(stLabel);
+    stField.appendChild(stRow);
+    ui.els.starStarModeLabel = stLabel;
+    ui.els.starStarModeSelect = stSelect;
+    ui.els.starStarColorInput = stColorInput;
+    starGrid.appendChild(stField);
+
+    // Random keys count slider
+    const starCountCtrl = buildParamSliderField({
+      paramKey: "starlightCount",
+      labelKey: "lights.starlight.count",
+      ariaKey: "lights.starlight.countAria",
+      min: 1,
+      max: 60,
+      step: 1,
+      value: ep.starlightCount,
+      format: (v) => String(Math.round(v)),
+      parse: (v) => Math.round(v),
+    });
+    ui.els.starCountLabel = starCountCtrl.label;
+    ui.els.starCountSlider = starCountCtrl.slider;
+    ui.els.starCountBadge = starCountCtrl.badge;
+    starGrid.appendChild(starCountCtrl.field);
+
+    // Starlight fade duration slider
+    const starFadeCtrl = buildParamSliderField({
+      paramKey: "starlightFadeMs",
+      labelKey: "lights.starlight.fade",
+      ariaKey: "lights.starlight.fadeAria",
+      min: 200,
+      max: 5000,
+      step: 50,
+      value: ep.starlightFadeMs,
+      format: (v) => Math.round(v) + " ms",
+      parse: (v) => Math.round(v),
+    });
+    ui.els.starFadeLabel = starFadeCtrl.label;
+    ui.els.starFadeSlider = starFadeCtrl.slider;
+    ui.els.starFadeBadge = starFadeCtrl.badge;
+    starGrid.appendChild(starFadeCtrl.field);
+
+    starBox.appendChild(starGrid);
+    const starActions = buildEffectActions("starlight");
+    ui.els.starApplySelLabel = starActions.selLabel;
+    ui.els.starApplyAllLabel = starActions.allLabel;
+    starBox.appendChild(starActions.row);
+    body.appendChild(starBox);
+
+    // --- 5. Reactive Ripple panel ---
+    const rippleBox = elCreate("div", "effect-panel is-hidden");
+    ui.els.panels.reactiveRipple = rippleBox;
+
+    const rippleTitle = elCreate("div", "inspector-section-title");
+    rippleTitle.appendChild(elCreate("span", "spectral-dot"));
+    const rippleTitleText = elCreate("span", "", t("lights.ripple.title"));
+    rippleTitle.appendChild(rippleTitleText);
+    ui.els.rippleTitleText = rippleTitleText;
+    rippleBox.appendChild(rippleTitle);
+
+    const rippleDesc = elCreate("p", "rainbow-desc", t("lights.ripple.desc"));
+    ui.els.rippleDesc = rippleDesc;
+    rippleBox.appendChild(rippleDesc);
+
+    const rippleGrid = elCreate("div", "effect-grid");
+
+    // Ripple color mode + conditional color
+    const rpField = elCreate("div", "effect-field");
+    const rpLabel = elCreate("label", "effect-field-label", t("lights.ripple.colorMode"));
+    const rpRow = elCreate("div", "effect-field-row");
+    const rpSelect = document.createElement("select");
+    rpSelect.className = "effect-select";
+    populateSelectOptions(
+      rpSelect,
+      RIPPLE_COLOR_MODES.map((m) => ({ value: m, key: "lights.ripple.colorMode." + m }))
+    );
+    rpSelect.value = ep.rippleColorMode;
+    const rpColorInput = buildInlineColorInput(
+      "rippleColor",
+      ep.rippleColor,
+      "lights.ripple.colorAria"
+    );
+    rpColorInput.classList.toggle("is-hidden", ep.rippleColorMode !== "static");
+    rpSelect.addEventListener("change", () => {
+      const next = rpSelect.value;
+      rpColorInput.classList.toggle("is-hidden", next !== "static");
+      sendEffectParams({ rippleColorMode: next }, true);
+      syncEffectPreviewVars();
+    });
+    rpRow.appendChild(rpSelect);
+    rpRow.appendChild(rpColorInput);
+    rpField.appendChild(rpLabel);
+    rpField.appendChild(rpRow);
+    ui.els.rippleColorModeLabel = rpLabel;
+    ui.els.rippleColorModeSelect = rpSelect;
+    ui.els.rippleColorInput = rpColorInput;
+    rippleGrid.appendChild(rpField);
+
+    // Ripple fade duration slider
+    const rippleFadeCtrl = buildParamSliderField({
+      paramKey: "rippleFadeMs",
+      labelKey: "lights.ripple.fade",
+      ariaKey: "lights.ripple.fadeAria",
+      min: 200,
+      max: 4000,
+      step: 50,
+      value: ep.rippleFadeMs,
+      format: (v) => Math.round(v) + " ms",
+      parse: (v) => Math.round(v),
+    });
+    ui.els.rippleFadeLabel = rippleFadeCtrl.label;
+    ui.els.rippleFadeSlider = rippleFadeCtrl.slider;
+    ui.els.rippleFadeBadge = rippleFadeCtrl.badge;
+    rippleGrid.appendChild(rippleFadeCtrl.field);
+
+    // Ripple wave speed slider
+    const rippleSpeedCtrl = buildParamSliderField({
+      paramKey: "rippleSpeed",
+      labelKey: "lights.ripple.speed",
+      ariaKey: "lights.ripple.speedAria",
+      min: 3.0,
+      max: 40.0,
+      step: 0.5,
+      value: ep.rippleSpeed,
+      format: (v) => Number(v).toFixed(1) + " u/s",
+      parse: (v) => Math.round(v * 2) / 2,
+    });
+    ui.els.rippleSpeedLabel = rippleSpeedCtrl.label;
+    ui.els.rippleSpeedSlider = rippleSpeedCtrl.slider;
+    ui.els.rippleSpeedBadge = rippleSpeedCtrl.badge;
+    rippleGrid.appendChild(rippleSpeedCtrl.field);
+
+    rippleBox.appendChild(rippleGrid);
+    const rippleActions = buildEffectActions("reactiveRipple");
+    ui.els.rippleApplySelLabel = rippleActions.selLabel;
+    ui.els.rippleApplyAllLabel = rippleActions.allLabel;
+    rippleBox.appendChild(rippleActions.row);
+    body.appendChild(rippleBox);
+
+    panel.appendChild(body);
+    setActiveModeUI(ui.activeMode);
     return panel;
   }
 
@@ -1383,8 +2253,12 @@
     if (ui.els.lightBarHeaderLabel) {
       ui.els.lightBarHeaderLabel.textContent = t("lights.bar.header", { count: ui.zoneCount });
     }
-    if (ui.els.btnModeStatic) ui.els.btnModeStatic.textContent = t("lights.mode.static");
-    if (ui.els.btnModeRainbowLabel) ui.els.btnModeRainbowLabel.textContent = t("lights.mode.rainbow");
+    EFFECT_MODES.forEach((mType) => {
+      if (ui.els.modeLabels[mType]) {
+        ui.els.modeLabels[mType].textContent = modeLabel(mType);
+      }
+    });
+    // Static
     if (ui.els.staticTitleText) ui.els.staticTitleText.textContent = t("lights.static.title");
     if (ui.els.colorInput) ui.els.colorInput.setAttribute("aria-label", t("lights.static.pickerAria"));
     if (ui.els.hexLabelText) ui.els.hexLabelText.nodeValue = t("lights.static.hex");
@@ -1399,11 +2273,52 @@
       btn.setAttribute("aria-label", label);
       if (btn._nameEl) btn._nameEl.textContent = label;
     });
-    if (ui.els.rainbowTitleText) ui.els.rainbowTitleText.textContent = t("lights.rainbow.title");
-    if (ui.els.rainbowDesc) ui.els.rainbowDesc.textContent = t("lights.rainbow.desc");
-    if (ui.els.btnApplyRainbowLabel) ui.els.btnApplyRainbowLabel.textContent = t("lights.rainbow.apply");
-    if (ui.els.speedLabel) ui.els.speedLabel.textContent = t("lights.rainbow.speed");
-    if (ui.els.speedSlider) ui.els.speedSlider.setAttribute("aria-label", t("lights.rainbow.speedAria"));
+    // Color Wave
+    if (ui.els.waveTitleText) ui.els.waveTitleText.textContent = t("lights.rainbow.title");
+    if (ui.els.waveDesc) ui.els.waveDesc.textContent = t("lights.rainbow.desc");
+    if (ui.els.waveDirLabel) ui.els.waveDirLabel.textContent = t("lights.wave.direction");
+    updateSelectOptionTranslations(ui.els.waveDirSelect);
+    if (ui.els.waveWidthLabel) ui.els.waveWidthLabel.textContent = t("lights.wave.width");
+    if (ui.els.waveWidthSlider) ui.els.waveWidthSlider.setAttribute("aria-label", t("lights.wave.widthAria"));
+    if (ui.els.waveSpeedLabel) ui.els.waveSpeedLabel.textContent = t("lights.rainbow.speed");
+    if (ui.els.waveSpeedSlider) ui.els.waveSpeedSlider.setAttribute("aria-label", t("lights.rainbow.speedAria"));
+    if (ui.els.waveApplySelLabel) ui.els.waveApplySelLabel.textContent = t("lights.effect.applySelection");
+    if (ui.els.waveApplyAllLabel) ui.els.waveApplyAllLabel.textContent = t("lights.effect.applyAll");
+    // Rainbow Full
+    if (ui.els.fullTitleText) ui.els.fullTitleText.textContent = t("lights.rainbowFull.title");
+    if (ui.els.fullDesc) ui.els.fullDesc.textContent = t("lights.rainbowFull.desc");
+    if (ui.els.fullSpeedLabel) ui.els.fullSpeedLabel.textContent = t("lights.rainbow.speed");
+    if (ui.els.fullSpeedSlider) ui.els.fullSpeedSlider.setAttribute("aria-label", t("lights.rainbow.speedAria"));
+    if (ui.els.fullApplySelLabel) ui.els.fullApplySelLabel.textContent = t("lights.effect.applySelection");
+    if (ui.els.fullApplyAllLabel) ui.els.fullApplyAllLabel.textContent = t("lights.effect.applyAll");
+    // Starlight
+    if (ui.els.starTitleText) ui.els.starTitleText.textContent = t("lights.starlight.title");
+    if (ui.els.starDesc) ui.els.starDesc.textContent = t("lights.starlight.desc");
+    if (ui.els.starBgModeLabel) ui.els.starBgModeLabel.textContent = t("lights.starlight.bgMode");
+    updateSelectOptionTranslations(ui.els.starBgModeSelect);
+    if (ui.els.starBgColorInput) ui.els.starBgColorInput.setAttribute("aria-label", t("lights.starlight.bgColorAria"));
+    if (ui.els.starStarModeLabel) ui.els.starStarModeLabel.textContent = t("lights.starlight.starMode");
+    updateSelectOptionTranslations(ui.els.starStarModeSelect);
+    if (ui.els.starStarColorInput) ui.els.starStarColorInput.setAttribute("aria-label", t("lights.starlight.starColorAria"));
+    if (ui.els.starCountLabel) ui.els.starCountLabel.textContent = t("lights.starlight.count");
+    if (ui.els.starCountSlider) ui.els.starCountSlider.setAttribute("aria-label", t("lights.starlight.countAria"));
+    if (ui.els.starFadeLabel) ui.els.starFadeLabel.textContent = t("lights.starlight.fade");
+    if (ui.els.starFadeSlider) ui.els.starFadeSlider.setAttribute("aria-label", t("lights.starlight.fadeAria"));
+    if (ui.els.starApplySelLabel) ui.els.starApplySelLabel.textContent = t("lights.effect.applySelection");
+    if (ui.els.starApplyAllLabel) ui.els.starApplyAllLabel.textContent = t("lights.effect.applyAll");
+    // Reactive Ripple
+    if (ui.els.rippleTitleText) ui.els.rippleTitleText.textContent = t("lights.ripple.title");
+    if (ui.els.rippleDesc) ui.els.rippleDesc.textContent = t("lights.ripple.desc");
+    if (ui.els.rippleColorModeLabel) ui.els.rippleColorModeLabel.textContent = t("lights.ripple.colorMode");
+    updateSelectOptionTranslations(ui.els.rippleColorModeSelect);
+    if (ui.els.rippleColorInput) ui.els.rippleColorInput.setAttribute("aria-label", t("lights.ripple.colorAria"));
+    if (ui.els.rippleFadeLabel) ui.els.rippleFadeLabel.textContent = t("lights.ripple.fade");
+    if (ui.els.rippleFadeSlider) ui.els.rippleFadeSlider.setAttribute("aria-label", t("lights.ripple.fadeAria"));
+    if (ui.els.rippleSpeedLabel) ui.els.rippleSpeedLabel.textContent = t("lights.ripple.speed");
+    if (ui.els.rippleSpeedSlider) ui.els.rippleSpeedSlider.setAttribute("aria-label", t("lights.ripple.speedAria"));
+    if (ui.els.rippleApplySelLabel) ui.els.rippleApplySelLabel.textContent = t("lights.effect.applySelection");
+    if (ui.els.rippleApplyAllLabel) ui.els.rippleApplyAllLabel.textContent = t("lights.effect.applyAll");
+
     updateSelectionPill();
     if (ui.hoveredTarget) {
       updateTooltipContent(ui.hoveredTarget);
@@ -1454,33 +2369,37 @@
     ui.keyEls.forEach((entry, index) => {
       const m = keyModes[index];
       const c = keyColors[index] || [0, 0, 0];
-      const isRainbow = Boolean(m && m.type === "rainbow");
-      patchTargetVisual(entry, c, isRainbow, true);
+      const isDyn = isDynamicMode(m);
+      patchTargetVisual(entry, c, isDyn, true);
     });
 
     // Patch all light bar zones in-place
     ui.barEls.forEach((entry, index) => {
       const m = barModes[index];
       const c = barColors[index] || [0, 0, 0];
-      const isRainbow = Boolean(m && m.type === "rainbow");
-      patchTargetVisual(entry, c, isRainbow, false);
+      const isDyn = isDynamicMode(m);
+      patchTargetVisual(entry, c, isDyn, false);
     });
 
-    // Patch rainbow speed readout/slider if not actively dragging
+    // Patch rainbow speed readout/sliders if not actively dragging
     if (
       typeof state.rainbowSpeed === "number" &&
       Number.isFinite(state.rainbowSpeed) &&
       !ui.isDraggingSpeed &&
       Date.now() - ui.lastLocalSpeedAt > 350
     ) {
-      const rounded = Math.round(Math.max(5, Math.min(360, state.rainbowSpeed)));
-      if (ui.els.speedSlider && ui.els.speedSlider.value !== String(rounded)) {
-        ui.els.speedSlider.value = String(rounded);
-        syncSliderFill(ui.els.speedSlider);
-      }
-      if (ui.els.speedBadge) {
-        ui.els.speedBadge.textContent = rounded + " °/s";
-      }
+      syncSpeedControls(state.rainbowSpeed);
+    }
+
+    // Patch effect params if not actively interacting
+    if (
+      state.effectParams &&
+      typeof state.effectParams === "object" &&
+      !ui.isDraggingParams &&
+      !ui.colorPickerFocused &&
+      Date.now() - ui.lastLocalParamsAt > 450
+    ) {
+      syncEffectParamControls(state.effectParams);
     }
 
     // Keep tooltip fresh during rainbow animation

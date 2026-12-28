@@ -9,10 +9,11 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::autostart;
+use crate::effects::{EffectParams, RippleColorMode, StarlightLayerMode, WaveDirection};
 use crate::file_dialog::{self, FileDialogOutcome};
 use crate::layout::{self, KEYS, KEY_COUNT, LIGHT_BAR_COUNT, LIGHT_BAR_ZONES};
 use crate::logger;
-use crate::state::{KeyboardState, LedIndex, LedMode};
+use crate::state::{KeyboardState, LedIndex, LedMode, RgbColor};
 use crate::win_platform;
 
 const LOG_TAG: &str = "ipc";
@@ -57,6 +58,9 @@ pub struct LayoutPayload {
 pub enum LedModeDto {
     Static { r: u8, g: u8, b: u8 },
     Rainbow,
+    RainbowFull,
+    Starlight,
+    ReactiveRipple,
 }
 
 impl From<LedMode> for LedModeDto {
@@ -64,6 +68,9 @@ impl From<LedMode> for LedModeDto {
         match mode {
             LedMode::Static(r, g, b) => Self::Static { r, g, b },
             LedMode::Rainbow => Self::Rainbow,
+            LedMode::RainbowFull => Self::RainbowFull,
+            LedMode::Starlight => Self::Starlight,
+            LedMode::ReactiveRipple => Self::ReactiveRipple,
         }
     }
 }
@@ -73,7 +80,110 @@ impl From<LedModeDto> for LedMode {
         match dto {
             LedModeDto::Static { r, g, b } => Self::Static(r, g, b),
             LedModeDto::Rainbow => Self::Rainbow,
+            LedModeDto::RainbowFull => Self::RainbowFull,
+            LedModeDto::Starlight => Self::Starlight,
+            LedModeDto::ReactiveRipple => Self::ReactiveRipple,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EffectParamsDto {
+    pub direction: WaveDirection,
+    pub wave_width: f32,
+    pub starlight_bg_mode: StarlightLayerMode,
+    pub starlight_bg_color: RgbColor,
+    pub starlight_star_mode: StarlightLayerMode,
+    pub starlight_star_color: RgbColor,
+    pub starlight_count: u8,
+    pub starlight_fade_ms: u16,
+    pub ripple_color_mode: RippleColorMode,
+    pub ripple_color: RgbColor,
+    pub ripple_fade_ms: u16,
+    pub ripple_speed: f32,
+}
+
+impl From<EffectParams> for EffectParamsDto {
+    fn from(p: EffectParams) -> Self {
+        Self {
+            direction: p.direction,
+            wave_width: p.wave_width,
+            starlight_bg_mode: p.starlight_bg_mode,
+            starlight_bg_color: p.starlight_bg_color,
+            starlight_star_mode: p.starlight_star_mode,
+            starlight_star_color: p.starlight_star_color,
+            starlight_count: p.starlight_count,
+            starlight_fade_ms: p.starlight_fade_ms,
+            ripple_color_mode: p.ripple_color_mode,
+            ripple_color: p.ripple_color,
+            ripple_fade_ms: p.ripple_fade_ms,
+            ripple_speed: p.ripple_speed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EffectParamsPatchDto {
+    pub direction: Option<WaveDirection>,
+    pub wave_width: Option<f32>,
+    pub starlight_bg_mode: Option<StarlightLayerMode>,
+    pub starlight_bg_color: Option<RgbColor>,
+    pub starlight_star_mode: Option<StarlightLayerMode>,
+    pub starlight_star_color: Option<RgbColor>,
+    pub starlight_count: Option<u8>,
+    pub starlight_fade_ms: Option<u16>,
+    pub ripple_color_mode: Option<RippleColorMode>,
+    pub ripple_color: Option<RgbColor>,
+    pub ripple_fade_ms: Option<u16>,
+    pub ripple_speed: Option<f32>,
+}
+
+impl EffectParamsPatchDto {
+    fn apply_to(&self, params: &mut EffectParams) -> bool {
+        let mut discrete_change = false;
+        if let Some(d) = self.direction {
+            params.direction = d;
+            discrete_change = true;
+        }
+        if let Some(w) = self.wave_width {
+            params.wave_width = w;
+        }
+        if let Some(m) = self.starlight_bg_mode {
+            params.starlight_bg_mode = m;
+            discrete_change = true;
+        }
+        if let Some(c) = self.starlight_bg_color {
+            params.starlight_bg_color = c;
+        }
+        if let Some(m) = self.starlight_star_mode {
+            params.starlight_star_mode = m;
+            discrete_change = true;
+        }
+        if let Some(c) = self.starlight_star_color {
+            params.starlight_star_color = c;
+        }
+        if let Some(n) = self.starlight_count {
+            params.starlight_count = n;
+        }
+        if let Some(ms) = self.starlight_fade_ms {
+            params.starlight_fade_ms = ms;
+        }
+        if let Some(m) = self.ripple_color_mode {
+            params.ripple_color_mode = m;
+            discrete_change = true;
+        }
+        if let Some(c) = self.ripple_color {
+            params.ripple_color = c;
+        }
+        if let Some(ms) = self.ripple_fade_ms {
+            params.ripple_fade_ms = ms;
+        }
+        if let Some(sp) = self.ripple_speed {
+            params.ripple_speed = sp;
+        }
+        discrete_change
     }
 }
 
@@ -144,6 +254,7 @@ pub struct AppStatePayload {
     pub counts: ModeCountsDto,
     pub language: String,
     pub rainbow_speed: f32,
+    pub effect_params: EffectParamsDto,
     pub afk_enabled: bool,
     pub afk_timeout_secs: u16,
     pub connection: ConnectionDto,
@@ -187,6 +298,15 @@ pub enum IpcCommand {
         mode: LedModeDto,
     },
     SetAllRainbow,
+    SetAllMode {
+        mode: LedModeDto,
+    },
+    SetEffectParams {
+        params: EffectParamsPatchDto,
+    },
+    TriggerRippleKey {
+        index: usize,
+    },
     SetRainbowSpeed {
         speed: f32,
     },
@@ -359,6 +479,7 @@ impl IpcController {
             counts,
             language,
             rainbow_speed,
+            effect_params,
             afk_enabled,
             afk_timeout_secs,
             connection,
@@ -414,6 +535,7 @@ impl IpcController {
                 counts,
                 guard.language().to_string(),
                 guard.rainbow_speed(),
+                EffectParamsDto::from(guard.effect_params()),
                 guard.afk_enabled(),
                 guard.afk_timeout_secs(),
                 connection,
@@ -428,6 +550,7 @@ impl IpcController {
             counts,
             language,
             rainbow_speed,
+            effect_params,
             afk_enabled,
             afk_timeout_secs,
             connection,
@@ -502,6 +625,39 @@ impl IpcController {
                     guard.set_all_rainbow();
                 }
                 self.save_auto_config_now();
+                IpcSideEffect::None
+            }
+            IpcCommand::SetAllMode { mode } => {
+                let led_mode: LedMode = mode.into();
+                logger::info(
+                    LOG_TAG,
+                    &format!("Applying mode {led_mode:?} to all LEDs."),
+                );
+                {
+                    let mut guard = self.lock_state("set_all_mode");
+                    guard.set_all_mode(led_mode);
+                }
+                self.save_auto_config_now();
+                IpcSideEffect::None
+            }
+            IpcCommand::SetEffectParams { params } => {
+                let discrete = {
+                    let mut guard = self.lock_state("set_effect_params");
+                    let mut next = guard.effect_params();
+                    let discrete = params.apply_to(&mut next);
+                    guard.set_effect_params(next);
+                    discrete
+                };
+                if discrete {
+                    self.save_auto_config_now();
+                } else {
+                    self.mark_dirty();
+                }
+                IpcSideEffect::None
+            }
+            IpcCommand::TriggerRippleKey { index } => {
+                let mut guard = self.lock_state("trigger_ripple_key");
+                guard.trigger_ripple_key(index);
                 IpcSideEffect::None
             }
             IpcCommand::SetRainbowSpeed { speed } => {
@@ -1278,6 +1434,46 @@ mod tests {
         {
             let guard = state.lock().expect("lock");
             assert_eq!(guard.language(), "en");
+        }
+    }
+
+    #[test]
+    fn test_ipc_reactive_ripple_and_starlight_reapply_notifies() {
+        let (mut controller, state) = make_controller();
+        let signal = state.lock().expect("lock").render_signal();
+
+        for mode_json in [
+            r#"{ "type": "reactiveRipple" }"#,
+            r#"{ "type": "starlight" }"#,
+        ] {
+            let set_all = format!(r#"{{ "type": "setAllMode", "mode": {mode_json} }}"#);
+            let set_many = format!(
+                r#"{{ "type": "setModes", "targets": [{{ "kind": "key", "index": 0 }}], "mode": {mode_json} }}"#
+            );
+
+            assert_eq!(controller.handle_raw_message(&set_all), IpcSideEffect::None);
+            let (rev1, seq1) = (
+                state.lock().expect("lock").config_revision(),
+                signal.current_seq(),
+            );
+
+            // Re-apply via setAllMode
+            assert_eq!(controller.handle_raw_message(&set_all), IpcSideEffect::None);
+            let (rev2, seq2) = (
+                state.lock().expect("lock").config_revision(),
+                signal.current_seq(),
+            );
+            assert!(rev2 > rev1);
+            assert!(seq2 > seq1);
+
+            // Re-apply via setModes
+            assert_eq!(controller.handle_raw_message(&set_many), IpcSideEffect::None);
+            let (rev3, seq3) = (
+                state.lock().expect("lock").config_revision(),
+                signal.current_seq(),
+            );
+            assert!(rev3 > rev2);
+            assert!(seq3 > seq2);
         }
     }
 }

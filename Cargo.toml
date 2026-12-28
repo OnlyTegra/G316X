@@ -1,10 +1,11 @@
 [package]
 name = "g316x_rgb"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
 hidapi = "2"
+libloading = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tao = "0.38"

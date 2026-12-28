@@ -165,6 +165,16 @@
     return { root: box, label: lbl, value: val };
   }
 
+  function isDynamicMode(mode) {
+    if (!mode || typeof mode !== "object") return false;
+    return (
+      mode.type === "rainbow" ||
+      mode.type === "rainbowFull" ||
+      mode.type === "starlight" ||
+      mode.type === "reactiveRipple"
+    );
+  }
+
   function countModes(modes) {
     let staticCount = 0;
     let rainbowCount = 0;
@@ -172,7 +182,7 @@
       for (let i = 0; i < modes.length; i++) {
         const m = modes[i];
         if (!m) continue;
-        if (m.type === "rainbow") rainbowCount++;
+        if (isDynamicMode(m)) rainbowCount++;
         else if (m.type === "static") staticCount++;
       }
     }
@@ -862,7 +872,7 @@
       const idx = entry.index;
       const mode = keyModes[idx];
       const color = keyColors[idx];
-      const isRb = Boolean(mode && mode.type === "rainbow");
+      const isRb = isDynamicMode(mode);
       entry.root.classList.toggle("is-rainbow", isRb);
       entry.cap.classList.toggle("is-rainbow", isRb);
       applyLiveColorStyle(entry.cap, color, isRb);
@@ -875,7 +885,7 @@
       const idx = entry.index;
       const mode = barModes[idx];
       const color = barColors[idx];
-      const isRb = Boolean(mode && mode.type === "rainbow");
+      const isRb = isDynamicMode(mode);
       entry.root.classList.toggle("is-rainbow", isRb);
       applyLiveColorStyle(entry.root, color, isRb);
     }

@@ -1,11 +1,12 @@
 use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use hidapi::{HidApi, HidDevice};
 
+use crate::effects::reactive_ripple::GlobalKeyListener;
 use crate::layout::{
     HID_INTERFACE, HID_USAGE_LONG, HID_USAGE_PAGE, HID_USAGE_SHORT, KEY_COUNT, LIGHT_BAR_COUNT,
     PRODUCT_ID, VENDOR_ID,
@@ -15,8 +16,14 @@ use crate::state::{KeyboardState, LedColorUpdate, RenderSignal, MIN_AFK_TIMEOUT_
 use crate::win_platform;
 
 const STATIC_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
-const DYNAMIC_FAST_FRAME_INTERVAL: Duration = Duration::from_millis(16);
-const DYNAMIC_FULL_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+const TARGET_DYNAMIC_INTERVAL: Duration = Duration::from_micros(16_667);
+// Safe 40 Hz ceiling so the G316 X 98 MCU reliably latches every 0x08 0x7D commit
+// on sparse fixed-group updates (60 Hz / 16 ms causes Starlight & Ripple to drop).
+const MIN_USB_FRAME_INTERVAL: Duration = Duration::from_millis(25);
+const DATA_PACKET_INTERVAL: Duration = Duration::from_micros(1000);
+const COMMIT_SETTLE_DELAY: Duration = Duration::from_millis(2);
+const SPIN_THRESHOLD: Duration = Duration::from_millis(2);
+const MAX_FRAME_DT_SECS: f32 = 0.5;
 const AFK_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const RECONNECT_FAST_INTERVAL: Duration = Duration::from_secs(1);
 const RECONNECT_MAX_INTERVAL: Duration = Duration::from_secs(2);
@@ -26,8 +33,6 @@ const HANDSHAKE_READ_TIMEOUT_MS: i32 = 25;
 const HANDSHAKE_FINAL_DELAY: Duration = Duration::from_millis(100);
 const WAKE_SETTLE_DELAY: Duration = Duration::from_millis(50);
 const RELEASE_SETTLE_DELAY: Duration = Duration::from_millis(50);
-const DATA_PACKET_DELAY: Duration = Duration::from_millis(1);
-const COMMIT_SETTLE_DELAY: Duration = Duration::from_millis(4);
 const MAX_DRAIN_READS: usize = 8;
 const MAX_COMMIT_DRAIN_READS: usize = 64;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
@@ -215,6 +220,260 @@ pub fn compute_led_diff(
     }
 }
 
+#[cfg(windows)]
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(uPeriod: u32) -> u32;
+    fn timeEndPeriod(uPeriod: u32) -> u32;
+}
+
+/// RAII guard requesting 1 ms multimedia timer resolution on Windows so short
+/// condvar/sleep waits in the frame pacer do not quantize to ~15.6 ms.
+struct HighResTimerGuard(bool);
+
+impl HighResTimerGuard {
+    fn new() -> Self {
+        #[cfg(windows)]
+        {
+            let active = unsafe { timeBeginPeriod(1) == 0 };
+            if active {
+                logger::info("HID", "Timer di sistema Windows impostato a 1 ms (timeBeginPeriod).");
+            } else {
+                logger::warn("HID", "timeBeginPeriod(1) non riuscito: risoluzione timer predefinita.");
+            }
+            Self(active)
+        }
+        #[cfg(not(windows))]
+        {
+            Self(false)
+        }
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.0 {
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+            logger::info("HID", "Timer di sistema Windows ripristinato (timeEndPeriod).");
+        }
+    }
+}
+
+fn pace_until(deadline: Instant) {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining > SPIN_THRESHOLD {
+            thread::sleep(remaining - SPIN_THRESHOLD);
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+fn wait_until_hybrid(signal: &RenderSignal, seen_seq: u64, target: Instant) -> u64 {
+    loop {
+        let now = Instant::now();
+        let current = signal.current_seq();
+        if current != seen_seq || now >= target {
+            return current;
+        }
+        let remaining = target.saturating_duration_since(now);
+        if remaining > SPIN_THRESHOLD {
+            let wait = remaining - SPIN_THRESHOLD;
+            let new_seq = signal.wait_timeout_since(seen_seq, wait);
+            if new_seq != seen_seq {
+                return new_seq;
+            }
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+fn hid_debug_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("G316X_HID_DEBUG")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+fn is_special_single_led(id: u8) -> bool {
+    matches!(id, 0x61 | 0x65 | 0x68)
+}
+
+fn append_per_key_packets(updates: &[LedColorUpdate], out: &mut Vec<[u8; 20]>) {
+    let zero = LedColorUpdate {
+        id: 0,
+        r: 0,
+        g: 0,
+        b: 0,
+    };
+
+    // Pass 1 — Bank A: main keys (id <= 0x60), packed in groups of 3.
+    let mut buf = [zero; 3];
+    let mut count = 0usize;
+    for &u in updates {
+        if u.id <= 0x60 {
+            buf[count] = u;
+            count += 1;
+            if count == 3 {
+                out.push(pack_led_group(&buf));
+                count = 0;
+            }
+        }
+    }
+    if count > 0 {
+        out.push(pack_led_group(&buf[..count]));
+    }
+
+    // Pass 2 — Bank B: special single-LED group (0x61, 0x65, 0x68).
+    for &u in updates {
+        if is_special_single_led(u.id) {
+            let mut pkt = [0u8; 20];
+            pkt[0] = 0x11;
+            pkt[1] = 0xFF;
+            pkt[2] = 0x08;
+            pkt[3] = 0x1D;
+            pkt[4] = u.id;
+            pkt[5] = u.r;
+            pkt[6] = u.g;
+            pkt[7] = u.b;
+            pkt[8] = 0xFF;
+            out.push(pkt);
+        }
+    }
+
+    // Pass 3 — Bank C: modifiers (id >= 0x69), packed in groups of 3 strictly within Bank C.
+    count = 0;
+    for &u in updates {
+        if u.id >= 0x69 {
+            buf[count] = u;
+            count += 1;
+            if count == 3 {
+                out.push(pack_led_group(&buf));
+                count = 0;
+            }
+        }
+    }
+    if count > 0 {
+        out.push(pack_led_group(&buf[..count]));
+    }
+}
+
+fn append_light_bar_packets(updates: &[LedColorUpdate], out: &mut Vec<[u8; 20]>) {
+    for chunk in updates.chunks(3) {
+        out.push(pack_led_group(chunk));
+    }
+}
+
+/// Builds the ordered 20-byte HID++ 2.0 packets by walking the original
+/// key and light-bar arrays in **exact fixed groups of 3** (matching
+/// `Logitech_G316_X_98.js` verbatim), never shifting group boundaries.
+///
+/// - For each fixed group `offset..min(offset+3, len)`:
+///   - Skips the group if `!send_full` and every LED matches `prev`.
+///   - If the key group contains any special single-LED (`0x61`, `0x65`, `0x68`),
+///     emits each LED in that group as its own single-LED packet.
+///   - Otherwise emits `pack_led_group(chunk)` with the exact original triplet.
+/// - Appends a single commit packet at the end if any data packet was emitted.
+pub fn build_fixed_group_frame_packets_into(
+    prev_keys: &[LedColorUpdate],
+    curr_keys: &[LedColorUpdate],
+    prev_bar: &[LedColorUpdate],
+    curr_bar: &[LedColorUpdate],
+    send_full: bool,
+    out: &mut Vec<[u8; 20]>,
+) {
+    out.clear();
+
+    let mut offset = 0usize;
+    while offset < curr_keys.len() {
+        let end = (offset + 3).min(curr_keys.len());
+        let chunk = &curr_keys[offset..end];
+        let dirty = send_full
+            || chunk
+                .iter()
+                .enumerate()
+                .any(|(j, u)| prev_keys.get(offset + j) != Some(u));
+
+        if dirty {
+            if chunk.iter().any(|u| is_special_single_led(u.id)) {
+                // Keep all 3 single-LED packets of the [0x61, 0x65, 0x68] special group
+                // intact verbatim per Logitech_G316_X_98.js.
+                for &u in chunk {
+                    let mut pkt = [0u8; 20];
+                    pkt[0] = 0x11;
+                    pkt[1] = 0xFF;
+                    pkt[2] = 0x08;
+                    pkt[3] = 0x1D;
+                    pkt[4] = u.id;
+                    pkt[5] = u.r;
+                    pkt[6] = u.g;
+                    pkt[7] = u.b;
+                    pkt[8] = 0xFF;
+                    out.push(pkt);
+                }
+            } else {
+                out.push(pack_led_group(chunk));
+            }
+        }
+        offset = end;
+    }
+
+    let mut bar_offset = 0usize;
+    while bar_offset < curr_bar.len() {
+        let end = (bar_offset + 3).min(curr_bar.len());
+        let chunk = &curr_bar[bar_offset..end];
+        let dirty = send_full
+            || chunk
+                .iter()
+                .enumerate()
+                .any(|(j, u)| prev_bar.get(bar_offset + j) != Some(u));
+
+        if dirty {
+            out.push(pack_led_group(chunk));
+        }
+        bar_offset = end;
+    }
+
+    if !out.is_empty() {
+        out.push(build_commit_packet());
+    }
+}
+
+/// Builds the ordered 20-byte HID++ 2.0 packets for both per-key LEDs and the
+/// 30-zone light bar, followed by a single commit packet at the end.
+///
+/// If both slices are empty, `out` is cleared and 0 packets are emitted.
+/// Special single-LED framing for `0x65` and `0x68` is preserved.
+pub fn build_combined_frame_packets_into(
+    key_updates: &[LedColorUpdate],
+    bar_updates: &[LedColorUpdate],
+    out: &mut Vec<[u8; 20]>,
+) {
+    out.clear();
+    if key_updates.is_empty() && bar_updates.is_empty() {
+        return;
+    }
+
+    if !key_updates.is_empty() {
+        append_per_key_packets(key_updates, out);
+    }
+    if !bar_updates.is_empty() {
+        append_light_bar_packets(bar_updates, out);
+    }
+    out.push(build_commit_packet());
+}
+
 /// Builds the ordered 20-byte HID++ 2.0 packets for the per-key frame plus the commit packet
 /// into the caller's pre-allocated buffer.
 ///
@@ -227,29 +486,7 @@ pub fn build_per_key_packets_into(updates: &[LedColorUpdate], out: &mut Vec<[u8;
         return;
     }
 
-    for chunk in updates.chunks(3) {
-        let special_group = chunk.iter().any(|u| u.id == 0x65 || u.id == 0x68);
-
-        if special_group {
-            for special in chunk {
-                let mut pkt = [0u8; 20];
-                pkt[0] = 0x11;
-                pkt[1] = 0xFF;
-                pkt[2] = 0x08;
-                pkt[3] = 0x1D;
-                pkt[4] = special.id;
-                pkt[5] = special.r;
-                pkt[6] = special.g;
-                pkt[7] = special.b;
-                pkt[8] = 0xFF;
-                out.push(pkt);
-            }
-            continue;
-        }
-
-        out.push(pack_led_group(chunk));
-    }
-
+    append_per_key_packets(updates, out);
     out.push(build_commit_packet());
 }
 
@@ -273,9 +510,7 @@ pub fn build_light_bar_packets_into(updates: &[LedColorUpdate], out: &mut Vec<[u
         return;
     }
 
-    for chunk in updates.chunks(3) {
-        out.push(pack_led_group(chunk));
-    }
+    append_light_bar_packets(updates, out);
     out.push(build_commit_packet());
 }
 
@@ -614,8 +849,10 @@ fn drain_read_buffer(device: &HidDevice, buf_len: usize, label: &str) {
 }
 
 fn drain_long_ack_buffer(long_ep: &HidDevice, context: &str, trace_packets: bool) {
+    static LOGGED_ERROR_ACK_ONCE: AtomicBool = AtomicBool::new(false);
     let mut buf = [0u8; 20];
     let mut drained: usize = 0;
+    let debug = hid_debug_enabled();
 
     for iter in 1..=MAX_COMMIT_DRAIN_READS {
         let read_start = Instant::now();
@@ -635,6 +872,25 @@ fn drain_long_ack_buffer(long_ep: &HidDevice, context: &str, trace_packets: bool
         match read_res {
             Ok(n) if n > 0 => {
                 drained += 1;
+                if n >= 3 && (buf[2] == 0xFF || buf[3] == 0xFF) {
+                    if debug || !LOGGED_ERROR_ACK_ONCE.swap(true, Ordering::Relaxed) {
+                        logger::error(
+                            "HID",
+                            &format!(
+                                "HID++ ERROR ACK [{context}] iter={iter} ({n}B): {} (ulteriori duplicati silenziati senza G316X_HID_DEBUG=1)",
+                                format_hex(&buf[..n])
+                            ),
+                        );
+                    }
+                } else if debug {
+                    logger::info(
+                        "HID",
+                        &format!(
+                            "ACK [{context}] iter={iter} ({n}B): {}",
+                            format_hex(&buf[..n])
+                        ),
+                    );
+                }
             }
             Ok(_) => break,
             Err(err) => {
@@ -857,6 +1113,9 @@ fn send_packet_sequence(
     let total = packets.len();
     let mut max_write_elapsed = Duration::ZERO;
 
+    // Drain any stale ACK reports left over before starting this frame.
+    drain_long_ack_buffer(long_ep, "pre-frame", false);
+
     for (idx, packet) in packets.iter().enumerate() {
         let is_commit = idx + 1 == total;
 
@@ -871,9 +1130,9 @@ fn send_packet_sequence(
             );
         }
 
-        let write_start = Instant::now();
+        let pkt_start = Instant::now();
         let write_res = long_ep.write(packet);
-        let write_elapsed = write_start.elapsed();
+        let write_elapsed = pkt_start.elapsed();
         if write_elapsed > max_write_elapsed {
             max_write_elapsed = write_elapsed;
         }
@@ -901,10 +1160,10 @@ fn send_packet_sequence(
                     );
                 }
                 if is_commit {
-                    thread::sleep(COMMIT_SETTLE_DELAY);
+                    pace_until(pkt_start + COMMIT_SETTLE_DELAY);
                     drain_long_ack_buffer(long_ep, context, trace_packets);
                 } else {
-                    thread::sleep(DATA_PACKET_DELAY);
+                    pace_until(pkt_start + DATA_PACKET_INTERVAL);
                 }
             }
             Ok(written) => {
@@ -948,30 +1207,30 @@ fn send_packet_sequence(
 
 fn send_frame(
     endpoints: &HidEndpoints,
-    key_updates: &[LedColorUpdate],
-    bar_updates: &[LedColorUpdate],
-    packet_buf: &mut Vec<[u8; 20]>,
+    curr_keys: &[LedColorUpdate],
+    curr_bar: &[LedColorUpdate],
+    send_full: bool,
+    packet_buf: &[[u8; 20]],
     trace_packets: bool,
 ) -> Result<(Duration, usize), String> {
-    let mut max_write = Duration::ZERO;
-    let mut total_packets: usize = 0;
-
-    if !key_updates.is_empty() {
-        build_per_key_packets_into(key_updates, packet_buf);
-        total_packets = total_packets.saturating_add(packet_buf.len());
-        let key_max =
-            send_packet_sequence(&endpoints.long_ep, packet_buf, "per-key", trace_packets)?;
-        max_write = max_write.max(key_max);
+    if packet_buf.is_empty() {
+        return Ok((Duration::ZERO, 0));
     }
-
-    if !bar_updates.is_empty() {
-        build_light_bar_packets_into(bar_updates, packet_buf);
-        total_packets = total_packets.saturating_add(packet_buf.len());
-        let bar_max =
-            send_packet_sequence(&endpoints.long_ep, packet_buf, "light bar", trace_packets)?;
-        max_write = max_write.max(bar_max);
+    let total_packets = packet_buf.len();
+    if hid_debug_enabled() {
+        let nonzero_rgb = curr_keys
+            .iter()
+            .chain(curr_bar.iter())
+            .filter(|u| u.r != 0 || u.g != 0 || u.b != 0)
+            .count();
+        logger::info(
+            "HID",
+            &format!(
+                "TX frame: pkt={total_packets} full={send_full} nonzero_leds={nonzero_rgb}"
+            ),
+        );
     }
-
+    let max_write = send_packet_sequence(&endpoints.long_ep, packet_buf, "frame", trace_packets)?;
     Ok((max_write, total_packets))
 }
 
@@ -1086,30 +1345,334 @@ impl Drop for ExitFlagGuard {
     }
 }
 
-struct TickMeta {
-    reconnect_requested: bool,
+struct FrameSlotState {
+    pending_keys: Vec<LedColorUpdate>,
+    pending_bar: Vec<LedColorUpdate>,
+    pending_revision: u64,
+    has_pending: bool,
+    active_dynamic: bool,
+    should_be_afk: bool,
     afk_enabled: bool,
     afk_timeout_secs: u16,
-    has_rainbow: bool,
-    config_revision: u64,
-    snapshot_taken: bool,
+    idle_secs: u64,
+    reconnect_requested: bool,
+    sync_epoch: u64,
 }
 
-fn run_worker(
+impl FrameSlotState {
+    fn new() -> Self {
+        Self {
+            pending_keys: Vec::with_capacity(KEY_COUNT),
+            pending_bar: Vec::with_capacity(LIGHT_BAR_COUNT),
+            pending_revision: 0,
+            has_pending: false,
+            active_dynamic: false,
+            should_be_afk: false,
+            afk_enabled: false,
+            afk_timeout_secs: DEFAULT_ONBOARD_IDLE_SECS,
+            idle_secs: 0,
+            reconnect_requested: false,
+            sync_epoch: 0,
+        }
+    }
+}
+
+/// Single-slot mailbox decoupling the render/pacer thread from blocking USB HID I/O.
+///
+/// Newer frames overwrite an unconsumed pending frame via zero-allocation `std::mem::swap`,
+/// preventing queue lag and ensuring `KeyboardState` is never locked during USB writes.
+struct LatestFrameSlot {
+    state: Mutex<FrameSlotState>,
+    cv: Condvar,
+}
+
+struct ConsumedSlot {
+    has_frame: bool,
+    frame_revision: u64,
+    active_dynamic: bool,
+    should_be_afk: bool,
+    afk_enabled: bool,
+    afk_timeout_secs: u16,
+    idle_secs: u64,
+    reconnect_requested: bool,
+}
+
+impl LatestFrameSlot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(FrameSlotState::new()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, FrameSlotState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn sync_epoch(&self) -> u64 {
+        self.lock().sync_epoch
+    }
+
+    fn bump_sync_epoch(&self) {
+        let mut guard = self.lock();
+        guard.sync_epoch = guard.sync_epoch.wrapping_add(1);
+    }
+
+    fn notify_all(&self) {
+        self.cv.notify_all();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish(
+        &self,
+        keys: Option<&mut Vec<LedColorUpdate>>,
+        bar: Option<&mut Vec<LedColorUpdate>>,
+        revision: u64,
+        active_dynamic: bool,
+        should_be_afk: bool,
+        afk_enabled: bool,
+        afk_timeout_secs: u16,
+        idle_secs: u64,
+        reconnect_requested: bool,
+    ) {
+        let mut guard = self.lock();
+        if let (Some(k), Some(b)) = (keys, bar) {
+            std::mem::swap(&mut guard.pending_keys, k);
+            std::mem::swap(&mut guard.pending_bar, b);
+            guard.pending_revision = revision;
+            guard.has_pending = true;
+        }
+        guard.active_dynamic = active_dynamic;
+        guard.should_be_afk = should_be_afk;
+        guard.afk_enabled = afk_enabled;
+        guard.afk_timeout_secs = afk_timeout_secs;
+        guard.idle_secs = idle_secs;
+        if reconnect_requested {
+            guard.reconnect_requested = true;
+        }
+        self.cv.notify_one();
+    }
+
+    fn wait_and_take(
+        &self,
+        running: &AtomicBool,
+        frame_keys: &mut Vec<LedColorUpdate>,
+        frame_bar: &mut Vec<LedColorUpdate>,
+        timeout: Duration,
+    ) -> ConsumedSlot {
+        let mut guard = self.lock();
+        if !guard.has_pending && !guard.reconnect_requested && running.load(Ordering::Acquire) {
+            let (new_guard, _) = self
+                .cv
+                .wait_timeout(guard, timeout)
+                .unwrap_or_else(|p| p.into_inner());
+            guard = new_guard;
+        }
+
+        let has_frame = guard.has_pending;
+        if has_frame {
+            std::mem::swap(&mut guard.pending_keys, frame_keys);
+            std::mem::swap(&mut guard.pending_bar, frame_bar);
+            guard.has_pending = false;
+        }
+        let reconnect_requested = guard.reconnect_requested;
+        guard.reconnect_requested = false;
+
+        ConsumedSlot {
+            has_frame,
+            frame_revision: guard.pending_revision,
+            active_dynamic: guard.active_dynamic,
+            should_be_afk: guard.should_be_afk,
+            afk_enabled: guard.afk_enabled,
+            afk_timeout_secs: guard.afk_timeout_secs,
+            idle_secs: guard.idle_secs,
+            reconnect_requested,
+        }
+    }
+}
+
+fn run_render_thread(
     state: Arc<Mutex<KeyboardState>>,
     running: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     signal: Arc<RenderSignal>,
+    slot: Arc<LatestFrameSlot>,
 ) {
     let _exit_guard = ExitFlagGuard(exited);
-    logger::info("HID", "Thread HID++ avviato.");
+    logger::info("HID", "Thread render/pacer RGB avviato (60 FPS target).");
+
+    let mut last_tick = Instant::now();
+    let mut next_frame = Instant::now();
+    let mut last_pushed_revision: Option<u64> = None;
+    let mut last_published_meta: Option<(bool, bool, u16)> = None;
+    let mut seen_sync_epoch: u64 = slot.sync_epoch();
+    let mut was_active_dynamic = false;
+
+    let mut curr_keys: Vec<LedColorUpdate> = Vec::with_capacity(KEY_COUNT);
+    let mut curr_bar: Vec<LedColorUpdate> = Vec::with_capacity(LIGHT_BAR_COUNT);
+    let mut pressed_buf: Vec<usize> = Vec::with_capacity(32);
+    let mut key_listener: Option<GlobalKeyListener> = None;
+
+    while running.load(Ordering::Acquire) {
+        let tick_start = Instant::now();
+        let dt_secs = tick_start
+            .saturating_duration_since(last_tick)
+            .as_secs_f32()
+            .min(MAX_FRAME_DT_SECS);
+        last_tick = tick_start;
+
+        let idle_dur = win_platform::system_idle_duration().unwrap_or(Duration::ZERO);
+        let idle_secs = idle_dur.as_secs();
+
+        pressed_buf.clear();
+        if let Some(listener) = key_listener.as_ref() {
+            listener.drain_pressed_keys(&mut pressed_buf);
+        }
+
+        let current_sync_epoch = slot.sync_epoch();
+
+        let (
+            snapshot_taken,
+            config_revision,
+            active_dynamic,
+            should_be_afk,
+            afk_enabled,
+            afk_timeout_secs,
+            reconnect_requested,
+            want_key_listener,
+            seen_seq,
+        ) = {
+            let (mut guard, acquired_at) =
+                lock_state_traced(&state, "render_snapshot", false);
+            guard.advance_effects(dt_secs);
+            for &key_idx in &pressed_buf {
+                guard.trigger_ripple_key(key_idx);
+            }
+            let reconnect_requested = guard.take_reconnect_request();
+            let afk_enabled = guard.afk_enabled();
+            let afk_timeout_secs = guard.afk_timeout_secs();
+            let want_ripple = guard.has_any_reactive_ripple();
+            let active_dynamic = guard.has_any_continuous_effect() || guard.has_active_ripples();
+            let config_revision = guard.config_revision();
+            let should_be_afk =
+                afk_enabled && idle_dur >= Duration::from_secs(afk_timeout_secs as u64);
+            guard.set_activity_status(should_be_afk, idle_secs);
+
+            let just_went_idle = was_active_dynamic && !active_dynamic;
+            was_active_dynamic = if should_be_afk { false } else { active_dynamic };
+
+            let needs_push = active_dynamic
+                || just_went_idle
+                || reconnect_requested
+                || last_pushed_revision != Some(config_revision)
+                || current_sync_epoch != seen_sync_epoch;
+
+            let take_snapshot = !should_be_afk && needs_push;
+            if take_snapshot {
+                guard.fill_frame_snapshot(&mut curr_keys, &mut curr_bar);
+            }
+            // Capture seq AFTER mutating state (e.g. trigger_ripple_key) so we never self-wake!
+            let seen_seq = signal.current_seq();
+            release_state_lock(guard, acquired_at, "render_snapshot", false);
+            (
+                take_snapshot,
+                config_revision,
+                active_dynamic,
+                should_be_afk,
+                afk_enabled,
+                afk_timeout_secs,
+                reconnect_requested,
+                want_ripple && !should_be_afk,
+                seen_seq,
+            )
+        };
+
+        // Start/stop the global keyboard hook lazily only when Reactive Ripple is in use.
+        if want_key_listener && key_listener.is_none() {
+            let listener = GlobalKeyListener::start(Arc::clone(&signal));
+            key_listener = Some(listener);
+        } else if !want_key_listener && key_listener.is_some() {
+            if let Some(mut listener) = key_listener.take() {
+                listener.shutdown();
+            }
+        }
+
+        let current_meta = (should_be_afk, afk_enabled, afk_timeout_secs);
+        if snapshot_taken {
+            slot.publish(
+                Some(&mut curr_keys),
+                Some(&mut curr_bar),
+                config_revision,
+                active_dynamic,
+                should_be_afk,
+                afk_enabled,
+                afk_timeout_secs,
+                idle_secs,
+                reconnect_requested,
+            );
+            last_pushed_revision = Some(config_revision);
+            seen_sync_epoch = current_sync_epoch;
+            last_published_meta = Some(current_meta);
+        } else if reconnect_requested || last_published_meta != Some(current_meta) {
+            slot.publish(
+                None,
+                None,
+                config_revision,
+                active_dynamic,
+                should_be_afk,
+                afk_enabled,
+                afk_timeout_secs,
+                idle_secs,
+                reconnect_requested,
+            );
+            last_published_meta = Some(current_meta);
+        }
+
+        if reconnect_requested || !pressed_buf.is_empty() {
+            next_frame = tick_start;
+        }
+
+        // Hybrid high-precision 60 FPS frame pacer (backed by timeBeginPeriod(1) on Windows):
+        // sleeps on the condvar until ~2 ms before deadline, then briefly spin-waits for exact pacing.
+        if active_dynamic && !should_be_afk {
+            next_frame += TARGET_DYNAMIC_INTERVAL;
+            let now = Instant::now();
+            if next_frame < now {
+                next_frame = now;
+            }
+            let new_seq = wait_until_hybrid(&signal, seen_seq, next_frame);
+            if new_seq != seen_seq {
+                next_frame = Instant::now();
+            }
+        } else {
+            signal.wait_timeout_since(seen_seq, STATIC_IDLE_POLL_INTERVAL);
+            next_frame = Instant::now();
+        }
+    }
+
+    if let Some(mut listener) = key_listener.take() {
+        listener.shutdown();
+    }
+    slot.notify_all();
+    logger::info("HID", "Thread render/pacer RGB terminato.");
+}
+
+fn run_io_thread(
+    state: Arc<Mutex<KeyboardState>>,
+    running: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
+    signal: Arc<RenderSignal>,
+    slot: Arc<LatestFrameSlot>,
+) {
+    let _exit_guard = ExitFlagGuard(exited);
+    logger::info("HID", "Thread trasporto USB HID++ avviato.");
 
     let mut hid_api: Option<HidApi> = None;
     let mut cached_paths: Option<(CString, CString)> = None;
     let mut last_vhf_detected = false;
     let mut endpoints: Option<HidEndpoints> = None;
-    let mut last_tick = Instant::now();
-    let mut retry_cooldown = Duration::ZERO;
+    let mut retry_after: Option<Instant> = None;
+    let mut last_usb_frame_start: Option<Instant> = None;
     let mut consecutive_failures: u32 = 0;
     let mut frames_since_connect: u64 = 0;
     let mut last_heartbeat = Instant::now();
@@ -1120,77 +1683,47 @@ fn run_worker(
     let mut needs_full_sync = true;
     let mut last_sent_revision: Option<u64> = None;
 
-    let mut curr_keys: Vec<LedColorUpdate> = Vec::with_capacity(KEY_COUNT);
-    let mut curr_bar: Vec<LedColorUpdate> = Vec::with_capacity(LIGHT_BAR_COUNT);
+    let mut frame_keys: Vec<LedColorUpdate> = Vec::with_capacity(KEY_COUNT);
+    let mut frame_bar: Vec<LedColorUpdate> = Vec::with_capacity(LIGHT_BAR_COUNT);
     let mut last_sent_keys: Vec<LedColorUpdate> = Vec::with_capacity(KEY_COUNT);
     let mut last_sent_bar: Vec<LedColorUpdate> = Vec::with_capacity(LIGHT_BAR_COUNT);
-    let mut dirty_keys: Vec<LedColorUpdate> = Vec::with_capacity(KEY_COUNT);
-    let mut dirty_bar: Vec<LedColorUpdate> = Vec::with_capacity(LIGHT_BAR_COUNT);
-    let mut packet_buf: Vec<[u8; 20]> = Vec::with_capacity(40);
+    let mut packet_buf: Vec<[u8; 20]> = Vec::with_capacity(50);
 
     while running.load(Ordering::Acquire) {
-        let seen_seq = signal.current_seq();
+        let wait_timeout = if is_afk {
+            AFK_POLL_INTERVAL
+        } else if endpoints.is_none() {
+            RECONNECT_POLL_STEP
+        } else {
+            STATIC_IDLE_POLL_INTERVAL
+        };
+
+        let consumed = slot.wait_and_take(&running, &mut frame_keys, &mut frame_bar, wait_timeout);
+        if !running.load(Ordering::Acquire) {
+            break;
+        }
+
         let tick_start = Instant::now();
-        let dt_secs = tick_start.saturating_duration_since(last_tick).as_secs_f32();
-        last_tick = tick_start;
-
-        let idle_dur = win_platform::system_idle_duration().unwrap_or(Duration::ZERO);
-        let idle_secs = idle_dur.as_secs();
-
         let heartbeat_due = last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL;
         let trace_this_frame =
             (!is_afk && endpoints.is_some() && frames_since_connect == 0) || heartbeat_due;
 
-        let meta = {
-            let (mut guard, acquired_at) =
-                lock_state_traced(&state, "tick_snapshot", trace_this_frame);
-            guard.advance_rainbow(dt_secs);
-            let reconnect_requested = guard.take_reconnect_request();
-            let afk_enabled = guard.afk_enabled();
-            let afk_timeout_secs = guard.afk_timeout_secs();
-            let has_rainbow = guard.has_any_rainbow();
-            let config_revision = guard.config_revision();
-            let effective_idle = effective_firmware_idle_secs(afk_enabled, afk_timeout_secs);
-            let should_be_afk =
-                afk_enabled && idle_dur >= Duration::from_secs(afk_timeout_secs as u64);
-            guard.set_activity_status(should_be_afk, idle_secs);
+        let effective_idle =
+            effective_firmware_idle_secs(consumed.afk_enabled, consumed.afk_timeout_secs);
+        let should_be_afk = consumed.should_be_afk;
+        let idle_secs = consumed.idle_secs;
 
-            let can_skip_snapshot = endpoints.is_some()
-                && !is_afk
-                && !should_be_afk
-                && !reconnect_requested
-                && !has_rainbow
-                && !needs_full_sync
-                && last_sent_revision == Some(config_revision)
-                && effective_idle == applied_firmware_idle_secs;
-
-            if !can_skip_snapshot {
-                guard.fill_frame_snapshot(&mut curr_keys, &mut curr_bar);
-            }
-            release_state_lock(guard, acquired_at, "tick_snapshot", trace_this_frame);
-            TickMeta {
-                reconnect_requested,
-                afk_enabled,
-                afk_timeout_secs,
-                has_rainbow,
-                config_revision,
-                snapshot_taken: !can_skip_snapshot,
-            }
-        };
-
-        let effective_idle = effective_firmware_idle_secs(meta.afk_enabled, meta.afk_timeout_secs);
-        let should_be_afk =
-            meta.afk_enabled && idle_dur >= Duration::from_secs(meta.afk_timeout_secs as u64);
-
-        if meta.reconnect_requested {
+        if consumed.reconnect_requested {
             logger::info("HID", "Riconnessione manuale richiesta dall'utente.");
             endpoints = None;
             needs_full_sync = true;
             last_sent_revision = None;
             last_sent_keys.clear();
             last_sent_bar.clear();
-            retry_cooldown = Duration::ZERO;
+            retry_after = None;
             consecutive_failures = 0;
+            slot.bump_sync_epoch();
+            signal.notify();
         }
 
         // Handle ACTIVE <-> AFK transitions explicitly.
@@ -1198,9 +1731,8 @@ fn run_worker(
             logger::info(
                 "HID",
                 &format!(
-                    "Transizione stato attivita: ACTIVE -> AFK (inattivo da {:.1}s >= soglia {}s)",
-                    idle_dur.as_secs_f32(),
-                    meta.afk_timeout_secs
+                    "Transizione stato attivita: ACTIVE -> AFK (inattivo da {idle_secs}s >= soglia {}s)",
+                    consumed.afk_timeout_secs
                 ),
             );
             if let Some(ep) = endpoints.as_ref() {
@@ -1209,7 +1741,7 @@ fn run_worker(
                     logger::error("HID", &format!("Errore transizione AFK: {err_msg}"));
                     endpoints = None;
                     cached_paths = None;
-                    retry_cooldown = RECONNECT_FAST_INTERVAL;
+                    retry_after = Some(Instant::now() + RECONNECT_FAST_INTERVAL);
                 }
             }
             is_afk = true;
@@ -1221,8 +1753,7 @@ fn run_worker(
             logger::info(
                 "HID",
                 &format!(
-                    "Transizione stato attivita: AFK -> ACTIVE (input rilevato, idle={} ms)",
-                    idle_dur.as_millis()
+                    "Transizione stato attivita: AFK -> ACTIVE (input rilevato, idle={idle_secs}s)"
                 ),
             );
             is_afk = false;
@@ -1240,10 +1771,12 @@ fn run_worker(
                         logger::error("HID", &format!("Errore risveglio da AFK: {err_msg}"));
                         endpoints = None;
                         cached_paths = None;
-                        retry_cooldown = RECONNECT_FAST_INTERVAL;
+                        retry_after = Some(Instant::now() + RECONNECT_FAST_INTERVAL);
                     }
                 }
             }
+            slot.bump_sync_epoch();
+            signal.notify();
         }
 
         if is_afk {
@@ -1260,11 +1793,11 @@ fn run_worker(
                 heartbeat_frames = 0;
                 heartbeat_max_write = Duration::ZERO;
             }
-            signal.wait_timeout_since(seen_seq, AFK_POLL_INTERVAL);
             continue;
         }
 
-        if endpoints.is_none() && retry_cooldown.is_zero() {
+        let can_connect_now = retry_after.map_or(true, |t| Instant::now() >= t);
+        if endpoints.is_none() && can_connect_now {
             logger::info("HID", "Tentativo connessione e inizializzazione dispositivo...");
             match connect_and_initialize(
                 &mut hid_api,
@@ -1282,6 +1815,8 @@ fn run_worker(
                     last_sent_revision = None;
                     last_sent_keys.clear();
                     last_sent_bar.clear();
+                    slot.bump_sync_epoch();
+                    signal.notify();
                     let conflict_msg = if vhf_detected {
                         Some(
                             "Logitech G HUB / Illuminazione Dinamica Windows (VHF 0x0059) attivo in background: chiudere G HUB o disattivare Illuminazione Dinamica per evitare conflitti RGB."
@@ -1308,7 +1843,7 @@ fn run_worker(
                     } else {
                         RECONNECT_MAX_INTERVAL
                     };
-                    retry_cooldown = delay;
+                    retry_after = Some(Instant::now() + delay);
                     let delay_secs = delay.as_secs();
                     logger::warn(
                         "HID",
@@ -1344,6 +1879,8 @@ fn run_worker(
                         last_sent_revision = None;
                         last_sent_keys.clear();
                         last_sent_bar.clear();
+                        slot.bump_sync_epoch();
+                        signal.notify();
                     }
                     Err(err_msg) => {
                         logger::error(
@@ -1356,104 +1893,106 @@ fn run_worker(
                         last_sent_revision = None;
                         last_sent_keys.clear();
                         last_sent_bar.clear();
-                        retry_cooldown = RECONNECT_FAST_INTERVAL;
+                        slot.bump_sync_epoch();
+                        signal.notify();
+                        retry_after = Some(Instant::now() + RECONNECT_FAST_INTERVAL);
                     }
                 }
             }
         }
 
         let Some(ep) = endpoints.as_ref() else {
-            retry_cooldown = retry_cooldown.saturating_sub(RECONNECT_POLL_STEP);
+            let remaining_cd = retry_after
+                .map(|t| t.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::ZERO);
             if heartbeat_due {
                 let window_secs = last_heartbeat.elapsed().as_secs_f64();
                 logger::info(
                     "HID",
                     &format!(
                         "Heartbeat HID: connected=false | stato=ACTIVE | retry_cooldown={:.2}s | finestra={window_secs:.2}s",
-                        retry_cooldown.as_secs_f64()
+                        remaining_cd.as_secs_f64()
                     ),
                 );
                 last_heartbeat = Instant::now();
                 heartbeat_frames = 0;
                 heartbeat_max_write = Duration::ZERO;
             }
-            signal.wait_timeout_since(seen_seq, RECONNECT_POLL_STEP);
             continue;
         };
 
-        // Static and fully synced: skip snapshot and diffing entirely.
-        if !meta.snapshot_taken {
+        if !consumed.has_frame {
             if heartbeat_due {
                 let window_secs = last_heartbeat.elapsed().as_secs_f64();
                 logger::info(
                     "HID",
                     &format!(
-                        "Heartbeat HID: connected=true | stato=ACTIVE (idle={idle_secs}s, rev={}, static invariato, rainbow=false) | {heartbeat_frames} frame in {window_secs:.2}s",
-                        meta.config_revision
+                        "Heartbeat HID: connected=true | stato=ACTIVE (idle={idle_secs}s, rev={:?}, static invariato, dynamic={}) | {heartbeat_frames} frame in {window_secs:.2}s",
+                        last_sent_revision,
+                        consumed.active_dynamic
                     ),
                 );
                 last_heartbeat = Instant::now();
                 heartbeat_frames = 0;
                 heartbeat_max_write = Duration::ZERO;
             }
-            signal.wait_timeout_since(seen_seq, STATIC_IDLE_POLL_INTERVAL);
             continue;
         }
 
         let send_full = needs_full_sync
-            || last_sent_keys.len() != curr_keys.len()
-            || last_sent_bar.len() != curr_bar.len();
+            || last_sent_keys.len() != frame_keys.len()
+            || last_sent_bar.len() != frame_bar.len()
+            || last_sent_revision != Some(consumed.frame_revision);
 
-        let (keys_to_send, bar_to_send) = if send_full {
-            (curr_keys.as_slice(), curr_bar.as_slice())
-        } else {
-            compute_led_diff(&last_sent_keys, &curr_keys, &mut dirty_keys);
-            compute_led_diff(&last_sent_bar, &curr_bar, &mut dirty_bar);
-            (dirty_keys.as_slice(), dirty_bar.as_slice())
-        };
+        build_fixed_group_frame_packets_into(
+            &last_sent_keys,
+            &frame_keys,
+            &last_sent_bar,
+            &frame_bar,
+            send_full,
+            &mut packet_buf,
+        );
 
-        if keys_to_send.is_empty() && bar_to_send.is_empty() {
-            last_sent_revision = Some(meta.config_revision);
+        if packet_buf.is_empty() {
+            last_sent_revision = Some(consumed.frame_revision);
             if heartbeat_due {
                 let window_secs = last_heartbeat.elapsed().as_secs_f64();
                 logger::info(
                     "HID",
                     &format!(
-                        "Heartbeat HID: connected=true | stato=ACTIVE (idle={idle_secs}s, rev={}, diff vuoto, rainbow={}) | {heartbeat_frames} frame in {window_secs:.2}s",
-                        meta.config_revision,
-                        meta.has_rainbow
+                        "Heartbeat HID: connected=true | stato=ACTIVE (idle={idle_secs}s, rev={}, diff vuoto, dynamic={}) | {heartbeat_frames} frame in {window_secs:.2}s",
+                        consumed.frame_revision,
+                        consumed.active_dynamic
                     ),
                 );
                 last_heartbeat = Instant::now();
                 heartbeat_frames = 0;
                 heartbeat_max_write = Duration::ZERO;
             }
-            let wait_interval = if meta.has_rainbow {
-                DYNAMIC_FAST_FRAME_INTERVAL
-            } else {
-                STATIC_IDLE_POLL_INTERVAL
-            };
-            let elapsed = tick_start.elapsed();
-            if elapsed < wait_interval {
-                signal.wait_timeout_since(seen_seq, wait_interval - elapsed);
-            }
             continue;
         }
 
+        if let Some(prev_start) = last_usb_frame_start {
+            pace_until(prev_start + MIN_USB_FRAME_INTERVAL);
+        }
+
+        let frame_start = Instant::now();
         match send_frame(
             ep,
-            keys_to_send,
-            bar_to_send,
-            &mut packet_buf,
+            &frame_keys,
+            &frame_bar,
+            send_full,
+            &packet_buf,
             trace_this_frame,
         ) {
             Ok((max_write, total_packets)) => {
+                last_usb_frame_start = Some(frame_start);
                 last_sent_keys.clear();
-                last_sent_keys.extend_from_slice(&curr_keys);
+                last_sent_keys.extend_from_slice(&frame_keys);
                 last_sent_bar.clear();
-                last_sent_bar.extend_from_slice(&curr_bar);
+                last_sent_bar.extend_from_slice(&frame_bar);
                 needs_full_sync = false;
-                last_sent_revision = Some(meta.config_revision);
+                last_sent_revision = Some(consumed.frame_revision);
                 frames_since_connect = frames_since_connect.saturating_add(1);
                 heartbeat_frames = heartbeat_frames.saturating_add(1);
                 if max_write > heartbeat_max_write {
@@ -1490,16 +2029,6 @@ fn run_worker(
                     heartbeat_frames = 0;
                     heartbeat_max_write = Duration::ZERO;
                 }
-                let frame_interval = if !meta.has_rainbow {
-                    STATIC_IDLE_POLL_INTERVAL
-                } else if total_packets <= 12 {
-                    DYNAMIC_FAST_FRAME_INTERVAL
-                } else {
-                    DYNAMIC_FULL_FRAME_INTERVAL
-                };
-                if elapsed < frame_interval {
-                    signal.wait_timeout_since(seen_seq, frame_interval - elapsed);
-                }
             }
             Err(err_msg) => {
                 endpoints = None;
@@ -1508,13 +2037,15 @@ fn run_worker(
                 last_sent_revision = None;
                 last_sent_keys.clear();
                 last_sent_bar.clear();
+                slot.bump_sync_epoch();
+                signal.notify();
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 let delay = if consecutive_failures <= 1 {
                     RECONNECT_FAST_INTERVAL
                 } else {
                     RECONNECT_MAX_INTERVAL
                 };
-                retry_cooldown = delay;
+                retry_after = Some(Instant::now() + delay);
                 let delay_secs = delay.as_secs();
                 logger::error(
                     "HID",
@@ -1535,7 +2066,6 @@ fn run_worker(
                 last_heartbeat = Instant::now();
                 heartbeat_frames = 0;
                 heartbeat_max_write = Duration::ZERO;
-                signal.wait_timeout_since(seen_seq, RECONNECT_POLL_STEP);
             }
         }
     }
@@ -1543,114 +2073,182 @@ fn run_worker(
     release_hardware_and_handles(&mut endpoints, &mut hid_api);
 }
 
+fn join_thread_with_timeout(
+    handle: Option<JoinHandle<()>>,
+    exited: &AtomicBool,
+    label: &str,
+) {
+    if let Some(handle) = handle {
+        logger::info(
+            "UI",
+            &format!(
+                "Shutdown HidRenderService: attesa terminazione ordinata {label} (timeout {} ms)...",
+                SHUTDOWN_JOIN_TIMEOUT.as_millis()
+            ),
+        );
+        let join_start = Instant::now();
+        while !exited.load(Ordering::Acquire) && join_start.elapsed() < SHUTDOWN_JOIN_TIMEOUT {
+            thread::sleep(SHUTDOWN_POLL_STEP);
+        }
+
+        if exited.load(Ordering::Acquire) {
+            match handle.join() {
+                Ok(()) => {
+                    logger::info(
+                        "UI",
+                        &format!(
+                            "Thread {label} terminato e unito correttamente in {:.2} ms.",
+                            elapsed_ms(join_start.elapsed())
+                        ),
+                    );
+                }
+                Err(_) => {
+                    logger::error(
+                        "UI",
+                        &format!(
+                            "Thread {label} terminato con PANIC durante join (dopo {:.2} ms).",
+                            elapsed_ms(join_start.elapsed())
+                        ),
+                    );
+                }
+            }
+        } else {
+            logger::warn(
+                "UI",
+                &format!(
+                    "Thread {label} bloccato in chiamata di sistema dopo {} ms: detach per chiusura immediata.",
+                    SHUTDOWN_JOIN_TIMEOUT.as_millis()
+                ),
+            );
+            drop(handle);
+        }
+    }
+}
+
 pub struct HidRenderService {
     running: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
+    io_exited: Arc<AtomicBool>,
     signal: Arc<RenderSignal>,
-    handle: Option<JoinHandle<()>>,
+    slot: Arc<LatestFrameSlot>,
+    render_handle: Option<JoinHandle<()>>,
+    io_handle: Option<JoinHandle<()>>,
+    _timer_guard: HighResTimerGuard,
 }
 
 impl HidRenderService {
     pub fn start(state: Arc<Mutex<KeyboardState>>) -> Self {
+        let timer_guard = HighResTimerGuard::new();
         let running = Arc::new(AtomicBool::new(true));
         let exited = Arc::new(AtomicBool::new(false));
+        let io_exited = Arc::new(AtomicBool::new(false));
         let signal = state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .render_signal();
-        let worker_running = Arc::clone(&running);
-        let worker_exited = Arc::clone(&exited);
-        let worker_state = Arc::clone(&state);
-        let worker_signal = Arc::clone(&signal);
+        let slot = Arc::new(LatestFrameSlot::new());
 
-        logger::info("main", "Creazione thread 'g316x-hid-render'...");
-        let handle = match thread::Builder::new()
-            .name("g316x-hid-render".to_string())
+        let render_running = Arc::clone(&running);
+        let render_exited = Arc::clone(&exited);
+        let render_state = Arc::clone(&state);
+        let render_signal = Arc::clone(&signal);
+        let render_slot = Arc::clone(&slot);
+
+        logger::info("main", "Creazione thread 'g316x-rgb-render'...");
+        let render_handle = match thread::Builder::new()
+            .name("g316x-rgb-render".to_string())
             .spawn(move || {
-                run_worker(worker_state, worker_running, worker_exited, worker_signal);
+                run_render_thread(
+                    render_state,
+                    render_running,
+                    render_exited,
+                    render_signal,
+                    render_slot,
+                );
             }) {
             Ok(h) => {
-                logger::info("main", "Thread 'g316x-hid-render' creato con successo.");
+                logger::info("main", "Thread 'g316x-rgb-render' creato con successo.");
                 Some(h)
             }
             Err(err) => {
                 running.store(false, Ordering::Release);
                 exited.store(true, Ordering::Release);
-                let msg = format!("Impossibile avviare il thread backend HID: {err}");
+                let msg = format!("Impossibile avviare il thread render RGB: {err}");
                 logger::error("main", &msg);
-                let (mut guard, acquired_at) = lock_state_traced(&state, "spawn_error", true);
+                let (mut guard, acquired_at) = lock_state_traced(&state, "spawn_render_error", true);
                 guard.set_connection_status(
                     false,
-                    "Errore avvio thread HID".to_string(),
+                    "Errore avvio thread render".to_string(),
                     Some(msg),
                 );
-                release_state_lock(guard, acquired_at, "spawn_error", true);
+                release_state_lock(guard, acquired_at, "spawn_render_error", true);
                 None
             }
+        };
+
+        let io_handle = if running.load(Ordering::Acquire) {
+            let io_running = Arc::clone(&running);
+            let io_done = Arc::clone(&io_exited);
+            let io_state = Arc::clone(&state);
+            let io_signal = Arc::clone(&signal);
+            let io_slot = Arc::clone(&slot);
+
+            logger::info("main", "Creazione thread 'g316x-hid-io'...");
+            match thread::Builder::new()
+                .name("g316x-hid-io".to_string())
+                .spawn(move || {
+                    run_io_thread(io_state, io_running, io_done, io_signal, io_slot);
+                }) {
+                Ok(h) => {
+                    logger::info("main", "Thread 'g316x-hid-io' creato con successo.");
+                    Some(h)
+                }
+                Err(err) => {
+                    running.store(false, Ordering::Release);
+                    io_exited.store(true, Ordering::Release);
+                    signal.notify();
+                    slot.notify_all();
+                    let msg = format!("Impossibile avviare il thread backend HID I/O: {err}");
+                    logger::error("main", &msg);
+                    let (mut guard, acquired_at) = lock_state_traced(&state, "spawn_io_error", true);
+                    guard.set_connection_status(
+                        false,
+                        "Errore avvio thread HID".to_string(),
+                        Some(msg),
+                    );
+                    release_state_lock(guard, acquired_at, "spawn_io_error", true);
+                    None
+                }
+            }
+        } else {
+            io_exited.store(true, Ordering::Release);
+            None
         };
 
         Self {
             running,
             exited,
+            io_exited,
             signal,
-            handle,
+            slot,
+            render_handle,
+            io_handle,
+            _timer_guard: timer_guard,
         }
     }
 
     pub fn signal_handles(&self) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
-        (Arc::clone(&self.running), Arc::clone(&self.exited))
+        (Arc::clone(&self.running), Arc::clone(&self.io_exited))
     }
 
     pub fn shutdown(&mut self) {
         self.running.store(false, Ordering::Release);
         self.signal.notify();
-        if let Some(handle) = self.handle.take() {
-            logger::info(
-                "UI",
-                &format!(
-                    "Shutdown HidRenderService: attesa terminazione ordinata e rilascio lock HID++ (timeout {} ms)...",
-                    SHUTDOWN_JOIN_TIMEOUT.as_millis()
-                ),
-            );
-            let join_start = Instant::now();
-            while !self.exited.load(Ordering::Acquire)
-                && join_start.elapsed() < SHUTDOWN_JOIN_TIMEOUT
-            {
-                thread::sleep(SHUTDOWN_POLL_STEP);
-            }
-
-            if self.exited.load(Ordering::Acquire) {
-                match handle.join() {
-                    Ok(()) => {
-                        logger::info(
-                            "UI",
-                            &format!(
-                                "Thread HID++ terminato e unito correttamente in {:.2} ms.",
-                                elapsed_ms(join_start.elapsed())
-                            ),
-                        );
-                    }
-                    Err(_) => {
-                        logger::error(
-                            "UI",
-                            &format!(
-                                "Thread HID++ terminato con PANIC durante join (dopo {:.2} ms).",
-                                elapsed_ms(join_start.elapsed())
-                            ),
-                        );
-                    }
-                }
-            } else {
-                logger::warn(
-                    "UI",
-                    &format!(
-                        "Thread HID++ bloccato in chiamata di sistema dopo {} ms: detach per chiusura immediata.",
-                        SHUTDOWN_JOIN_TIMEOUT.as_millis()
-                    ),
-                );
-                drop(handle);
-            }
-        }
+        self.slot.notify_all();
+        let render_handle = self.render_handle.take();
+        let io_handle = self.io_handle.take();
+        join_thread_with_timeout(render_handle, &self.exited, "g316x-rgb-render");
+        join_thread_with_timeout(io_handle, &self.io_exited, "g316x-hid-io");
     }
 }
 
@@ -1837,6 +2435,7 @@ mod tests {
     fn test_shutdown_completes_without_blocking() {
         let running = Arc::new(AtomicBool::new(true));
         let exited = Arc::new(AtomicBool::new(false));
+        let io_exited = Arc::new(AtomicBool::new(true));
         let worker_exited = Arc::clone(&exited);
 
         let handle = thread::spawn(move || {
@@ -1847,14 +2446,93 @@ mod tests {
         let mut service = HidRenderService {
             running,
             exited,
+            io_exited,
             signal: Arc::new(RenderSignal::new()),
-            handle: Some(handle),
+            slot: Arc::new(LatestFrameSlot::new()),
+            render_handle: Some(handle),
+            io_handle: None,
+            _timer_guard: HighResTimerGuard(false),
         };
         let start = Instant::now();
         service.shutdown();
         let elapsed = start.elapsed();
         assert!(elapsed >= SHUTDOWN_JOIN_TIMEOUT);
         assert!(elapsed < SHUTDOWN_JOIN_TIMEOUT + Duration::from_secs(1));
+    }
+
+    #[test]
+    fn test_combined_frame_single_commit_and_special_keys() {
+        let keys = vec![
+            LedColorUpdate {
+                id: 0x61,
+                r: 1,
+                g: 2,
+                b: 3,
+            },
+            LedColorUpdate {
+                id: 0x65,
+                r: 10,
+                g: 20,
+                b: 30,
+            },
+            LedColorUpdate {
+                id: 0x68,
+                r: 40,
+                g: 50,
+                b: 60,
+            },
+        ];
+        let bar = vec![
+            LedColorUpdate {
+                id: 0xB1,
+                r: 70,
+                g: 80,
+                b: 90,
+            },
+            LedColorUpdate {
+                id: 0xB2,
+                r: 100,
+                g: 110,
+                b: 120,
+            },
+            LedColorUpdate {
+                id: 0xB3,
+                r: 130,
+                g: 140,
+                b: 150,
+            },
+        ];
+        let mut packets = Vec::new();
+
+        build_combined_frame_packets_into(&[], &[], &mut packets);
+        assert!(packets.is_empty());
+
+        build_combined_frame_packets_into(&keys, &bar, &mut packets);
+        // 3 single-LED special packets (0x61, 0x65, 0x68) + 1 packed bar packet + 1 commit = 5
+        assert_eq!(packets.len(), 5);
+        assert_eq!(
+            &packets[0][..12],
+            &[0x11, 0xFF, 0x08, 0x1D, 0x61, 1, 2, 3, 0xFF, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
+            &packets[1][..12],
+            &[0x11, 0xFF, 0x08, 0x1D, 0x65, 10, 20, 30, 0xFF, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
+            &packets[2][..12],
+            &[0x11, 0xFF, 0x08, 0x1D, 0x68, 40, 50, 60, 0xFF, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
+            &packets[3][..17],
+            &[
+                0x11, 0xFF, 0x08, 0x1D, 0xB1, 70, 80, 90, 0xB2, 100, 110, 120, 0xB3, 130, 140, 150,
+                0xFF
+            ]
+        );
+        let commit_pkt = build_commit_packet();
+        let commit_count = packets.iter().filter(|&&p| p == commit_pkt).count();
+        assert_eq!(commit_count, 1);
+        assert_eq!(packets[4], commit_pkt);
     }
 
     #[test]
@@ -1994,6 +2672,649 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(500),
             "expected immediate wakeup, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn test_diff_and_packets_turn_off_expired_ripple_leds() {
+        let prev_keys = vec![
+            LedColorUpdate {
+                id: 0x04,
+                r: 255,
+                g: 80,
+                b: 20,
+            },
+            LedColorUpdate {
+                id: 0x05,
+                r: 0,
+                g: 0,
+                b: 0,
+            },
+            LedColorUpdate {
+                id: 0x06,
+                r: 120,
+                g: 200,
+                b: 255,
+            },
+            LedColorUpdate {
+                id: 0x65,
+                r: 40,
+                g: 180,
+                b: 220,
+            },
+            LedColorUpdate {
+                id: 0x68,
+                r: 0,
+                g: 0,
+                b: 0,
+            },
+        ];
+        let prev_bar = vec![
+            LedColorUpdate {
+                id: 0xB1,
+                r: 15,
+                g: 190,
+                b: 240,
+            },
+            LedColorUpdate {
+                id: 0xB2,
+                r: 0,
+                g: 0,
+                b: 0,
+            },
+        ];
+
+        let curr_keys: Vec<LedColorUpdate> = prev_keys
+            .iter()
+            .map(|u| LedColorUpdate {
+                id: u.id,
+                r: 0,
+                g: 0,
+                b: 0,
+            })
+            .collect();
+        let curr_bar: Vec<LedColorUpdate> = prev_bar
+            .iter()
+            .map(|u| LedColorUpdate {
+                id: u.id,
+                r: 0,
+                g: 0,
+                b: 0,
+            })
+            .collect();
+
+        let mut diff_keys = Vec::new();
+        let mut diff_bar = Vec::new();
+        let mut packets = Vec::new();
+
+        compute_led_diff(&prev_keys, &curr_keys, &mut diff_keys);
+        compute_led_diff(&prev_bar, &curr_bar, &mut diff_bar);
+
+        // Every previously-lit LED must transition back to (0, 0, 0); already-black LEDs stay out.
+        assert_eq!(
+            diff_keys,
+            vec![
+                LedColorUpdate { id: 0x04, r: 0, g: 0, b: 0 },
+                LedColorUpdate { id: 0x06, r: 0, g: 0, b: 0 },
+                LedColorUpdate { id: 0x65, r: 0, g: 0, b: 0 },
+            ]
+        );
+        assert_eq!(
+            diff_bar,
+            vec![LedColorUpdate { id: 0xB1, r: 0, g: 0, b: 0 }]
+        );
+
+        build_combined_frame_packets_into(&diff_keys, &diff_bar, &mut packets);
+
+        // Bank A [0x04, 0x06] packs into 1 packet, Bank B [0x65] emits 1 single-LED packet
+        // + 1 light-bar packet (0xB1) + 1 commit packet = 4 packets total.
+        assert_eq!(packets.len(), 4);
+        assert_eq!(
+            &packets[0][..13],
+            &[0x11, 0xFF, 0x08, 0x1D, 0x04, 0, 0, 0, 0x06, 0, 0, 0, 0xFF]
+        );
+        assert_eq!(
+            &packets[1][..12],
+            &[0x11, 0xFF, 0x08, 0x1D, 0x65, 0, 0, 0, 0xFF, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
+            &packets[2][..12],
+            &[0x11, 0xFF, 0x08, 0x1D, 0xB1, 0, 0, 0, 0xFF, 0x00, 0x00, 0x00]
+        );
+        let commit_pkt = build_commit_packet();
+        assert_eq!(packets[3], commit_pkt);
+        assert_eq!(packets.iter().filter(|&&p| p == commit_pkt).count(), 1);
+    }
+
+    #[test]
+    fn test_sparse_diff_respects_hardware_bank_boundaries() {
+        let updates = vec![
+            LedColorUpdate { id: 0x60, r: 1, g: 2, b: 3 },
+            LedColorUpdate { id: 0x65, r: 4, g: 5, b: 6 },
+            LedColorUpdate { id: 0x69, r: 7, g: 8, b: 9 },
+            LedColorUpdate { id: 0x6A, r: 10, g: 11, b: 12 },
+        ];
+        let packets = build_per_key_packets(&updates);
+        // Bank A: [0x60], Bank B: [0x65], Bank C: [0x69, 0x6A], Commit
+        assert_eq!(packets.len(), 4);
+        assert_eq!(
+            &packets[0][..12],
+            &[0x11, 0xFF, 0x08, 0x1D, 0x60, 1, 2, 3, 0xFF, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
+            &packets[1][..12],
+            &[0x11, 0xFF, 0x08, 0x1D, 0x65, 4, 5, 6, 0xFF, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
+            &packets[2][..13],
+            &[0x11, 0xFF, 0x08, 0x1D, 0x69, 7, 8, 9, 0x6A, 10, 11, 12, 0xFF]
+        );
+        assert_eq!(packets[3], build_commit_packet());
+    }
+
+    #[test]
+    fn test_fluidity_frame_pacing_and_serialization_benchmark() {
+        let _timer = HighResTimerGuard::new();
+        let signal = RenderSignal::new();
+        let seen_seq = signal.current_seq();
+
+        const PACING_FRAMES: usize = 30;
+        let mut frame_ms = Vec::with_capacity(PACING_FRAMES);
+        let mut prev = Instant::now();
+        let mut target = prev + TARGET_DYNAMIC_INTERVAL;
+
+        for _ in 0..PACING_FRAMES {
+            let _ = wait_until_hybrid(&signal, seen_seq, target);
+            let now = Instant::now();
+            frame_ms.push(now.duration_since(prev).as_secs_f64() * 1000.0);
+            prev = now;
+            target += TARGET_DYNAMIC_INTERVAL;
+        }
+
+        let min_ms = frame_ms.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_ms = frame_ms.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let mean_ms = frame_ms.iter().sum::<f64>() / frame_ms.len() as f64;
+        let jitter_ms = max_ms - min_ms;
+
+        println!(
+            "[BENCH] frame_pacing (n={PACING_FRAMES}, target={:.3} ms): mean={mean_ms:.3} ms, min={min_ms:.3} ms, max={max_ms:.3} ms, jitter={jitter_ms:.3} ms",
+            TARGET_DYNAMIC_INTERVAL.as_secs_f64() * 1000.0
+        );
+
+        assert!(
+            (15.5..=19.0).contains(&mean_ms),
+            "expected mean frame interval within 15.5..=19.0 ms, got {mean_ms:.3} ms"
+        );
+        assert!(
+            max_ms <= 35.0,
+            "expected no frame > 35.0 ms, got max={max_ms:.3} ms"
+        );
+
+        // Benchmark 1,000 iterations of snapshot + diff + packet serialization with an active ripple.
+        let mut state = KeyboardState::new();
+        state.set_all_mode(crate::state::LedMode::ReactiveRipple);
+        state.trigger_ripple_key(40); // Space
+        state.advance_effects(0.08);
+
+        let mut curr_keys = Vec::with_capacity(KEYS.len());
+        let mut curr_bar = Vec::with_capacity(LIGHT_BAR_ZONES.len());
+        let prev_keys: Vec<LedColorUpdate> = KEYS
+            .iter()
+            .map(|k| LedColorUpdate {
+                id: k.id,
+                r: 0,
+                g: 0,
+                b: 0,
+            })
+            .collect();
+        let prev_bar: Vec<LedColorUpdate> = LIGHT_BAR_ZONES
+            .iter()
+            .map(|z| LedColorUpdate {
+                id: z.id,
+                r: 0,
+                g: 0,
+                b: 0,
+            })
+            .collect();
+        let mut diff_keys = Vec::with_capacity(KEYS.len());
+        let mut diff_bar = Vec::with_capacity(LIGHT_BAR_ZONES.len());
+        let mut packets = Vec::with_capacity(48);
+
+        const SERIAL_ITERS: usize = 1000;
+        let mut total_us = 0.0_f64;
+        let mut max_us = 0.0_f64;
+        let mut total_packets = 0usize;
+
+        for _ in 0..SERIAL_ITERS {
+            let iter_start = Instant::now();
+            state.fill_frame_snapshot(&mut curr_keys, &mut curr_bar);
+            compute_led_diff(&prev_keys, &curr_keys, &mut diff_keys);
+            compute_led_diff(&prev_bar, &curr_bar, &mut diff_bar);
+            build_combined_frame_packets_into(&diff_keys, &diff_bar, &mut packets);
+            let us = iter_start.elapsed().as_secs_f64() * 1_000_000.0;
+            total_us += us;
+            if us > max_us {
+                max_us = us;
+            }
+            total_packets += packets.len();
+        }
+
+        let mean_us = total_us / SERIAL_ITERS as f64;
+        println!(
+            "[BENCH] snapshot+diff+serialize (n={SERIAL_ITERS}, active_ripple): mean={mean_us:.2} us, max={max_us:.2} us, avg_pkts={:.1}",
+            total_packets as f64 / SERIAL_ITERS as f64
+        );
+        assert!(total_packets > SERIAL_ITERS, "expected active ripple to emit packets");
+    }
+
+    #[test]
+    fn test_diff_isolates_modifier_bank_and_turns_off_all_modifiers() {
+        let a_id = KEYS.iter().find(|k| k.name == "A").expect("A key").id;
+        let z_id = KEYS.iter().find(|k| k.name == "Z").expect("Z key").id;
+        let space_id = KEYS.iter().find(|k| k.name == "Space").expect("Space key").id;
+
+        let prev = vec![
+            LedColorUpdate { id: a_id, r: 200, g: 50, b: 10 },
+            LedColorUpdate { id: z_id, r: 10, g: 200, b: 50 },
+            LedColorUpdate { id: space_id, r: 50, g: 10, b: 200 },
+            // All modifiers: LCtrl 0x68, LShift 0x69, LAlt 0x6A, LWin 0x6B,
+            // RCtrl 0x6C, RShift 0x6D, RAlt 0x6E, Fn 0x6F.
+            LedColorUpdate { id: 0x68, r: 255, g: 0, b: 0 },
+            LedColorUpdate { id: 0x69, r: 0, g: 255, b: 0 },
+            LedColorUpdate { id: 0x6A, r: 0, g: 0, b: 255 },
+            LedColorUpdate { id: 0x6B, r: 255, g: 255, b: 0 },
+            LedColorUpdate { id: 0x6C, r: 255, g: 0, b: 255 },
+            LedColorUpdate { id: 0x6D, r: 0, g: 255, b: 255 },
+            LedColorUpdate { id: 0x6E, r: 128, g: 128, b: 128 },
+            LedColorUpdate { id: 0x6F, r: 64, g: 128, b: 255 },
+        ];
+        let curr: Vec<LedColorUpdate> = prev
+            .iter()
+            .map(|u| LedColorUpdate {
+                id: u.id,
+                r: 0,
+                g: 0,
+                b: 0,
+            })
+            .collect();
+
+        let mut diff = Vec::new();
+        let mut packets = Vec::new();
+        compute_led_diff(&prev, &curr, &mut diff);
+        assert_eq!(diff.len(), prev.len());
+
+        build_combined_frame_packets_into(&diff, &[], &mut packets);
+        assert!(!packets.is_empty());
+
+        let commit_pkt = build_commit_packet();
+        assert_eq!(packets.last(), Some(&commit_pkt));
+        assert_eq!(packets.iter().filter(|&&p| p == commit_pkt).count(), 1);
+
+        let data_packets = &packets[..packets.len() - 1];
+        let mut turned_off_modifiers = std::collections::BTreeMap::new();
+
+        for pkt in data_packets {
+            assert_eq!(&pkt[..4], &[0x11, 0xFF, 0x08, 0x1D]);
+            let mut ids = Vec::new();
+            let mut slot = 4;
+            while slot < 17 && pkt[slot] != 0xFF {
+                let id = pkt[slot];
+                let r = pkt[slot + 1];
+                let g = pkt[slot + 2];
+                let b = pkt[slot + 3];
+                ids.push((id, r, g, b));
+                slot += 4;
+            }
+            assert!(!ids.is_empty(), "empty data packet found");
+            assert_eq!(pkt[slot], 0xFF, "missing 0xFF terminator");
+
+            // No data packet may mix IDs <= 0x60 with IDs >= 0x61.
+            let has_bank_a = ids.iter().any(|&(id, ..)| id <= 0x60);
+            let has_bank_bc = ids.iter().any(|&(id, ..)| id >= 0x61);
+            assert!(
+                !(has_bank_a && has_bank_bc),
+                "packet mixed Bank A (<=0x60) and Bank B/C (>=0x61): {ids:?}"
+            );
+
+            // Special keys 0x61, 0x65, 0x68 must be single-LED packets.
+            if ids.iter().any(|&(id, ..)| matches!(id, 0x61 | 0x65 | 0x68)) {
+                assert_eq!(
+                    ids.len(),
+                    1,
+                    "special LED must be isolated in a single-LED packet: {ids:?}"
+                );
+            }
+
+            // Record modifier turn-offs (0x68..=0x6F).
+            for &(id, r, g, b) in &ids {
+                if (0x68..=0x6F).contains(&id) {
+                    if id >= 0x69 {
+                        assert!(
+                            ids.iter().all(|&(other, ..)| other >= 0x69),
+                            "Bank C packet must contain only modifiers >= 0x69: {ids:?}"
+                        );
+                    }
+                    turned_off_modifiers.insert(id, (r, g, b));
+                }
+            }
+        }
+
+        for mod_id in 0x68..=0x6F {
+            assert_eq!(
+                turned_off_modifiers.get(&mod_id),
+                Some(&(0, 0, 0)),
+                "modifier 0x{mod_id:02X} missing (0, 0, 0) turn-off packet"
+            );
+        }
+    }
+
+    #[test]
+    fn test_fixed_group_frame_preserves_original_boundaries() {
+        assert_eq!(KEYS.len(), 97);
+        assert_eq!(LIGHT_BAR_ZONES.len(), 30);
+
+        let prev_keys: Vec<LedColorUpdate> = KEYS
+            .iter()
+            .map(|k| LedColorUpdate {
+                id: k.id,
+                r: 0,
+                g: 0,
+                b: 0,
+            })
+            .collect();
+        let prev_bar: Vec<LedColorUpdate> = LIGHT_BAR_ZONES
+            .iter()
+            .map(|z| LedColorUpdate {
+                id: z.id,
+                r: 0,
+                g: 0,
+                b: 0,
+            })
+            .collect();
+
+        let mut packets = Vec::new();
+
+        // 1. Unchanged with send_full = false emits 0 packets.
+        build_fixed_group_frame_packets_into(
+            &prev_keys,
+            &prev_keys,
+            &prev_bar,
+            &prev_bar,
+            false,
+            &mut packets,
+        );
+        assert!(packets.is_empty());
+
+        // 2. Full sync emits 35 key packets + 10 bar packets + 1 commit = 46 packets.
+        build_fixed_group_frame_packets_into(
+            &prev_keys,
+            &prev_keys,
+            &prev_bar,
+            &prev_bar,
+            true,
+            &mut packets,
+        );
+        assert_eq!(packets.len(), 46);
+        assert_eq!(packets[45], build_commit_packet());
+        assert_eq!(packets[29][4], 0x61);
+        assert_eq!(packets[29][8], 0xFF);
+        assert_eq!(packets[30][4], 0x65);
+        assert_eq!(packets[30][8], 0xFF);
+        assert_eq!(packets[31][4], 0x68);
+        assert_eq!(packets[31][8], 0xFF);
+
+        // 3. Single key change emits ONLY its exact original fixed 3-LED group + commit.
+        let mut curr_keys = prev_keys.clone();
+        curr_keys[4] = LedColorUpdate {
+            id: KEYS[4].id,
+            r: 255,
+            g: 128,
+            b: 64,
+        };
+        build_fixed_group_frame_packets_into(
+            &prev_keys,
+            &curr_keys,
+            &prev_bar,
+            &prev_bar,
+            false,
+            &mut packets,
+        );
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0][4], KEYS[3].id);
+        assert_eq!(packets[0][8], KEYS[4].id);
+        assert_eq!(&packets[0][9..12], &[255, 128, 64]);
+        assert_eq!(packets[0][12], KEYS[5].id);
+        assert_eq!(packets[0][16], 0xFF);
+        assert_eq!(packets[1], build_commit_packet());
+
+        // 4. Change in special group (0x65) emits all 3 single-LED packets + commit.
+        let mut special_keys = prev_keys.clone();
+        special_keys[88] = LedColorUpdate {
+            id: KEYS[88].id,
+            r: 10,
+            g: 20,
+            b: 30,
+        };
+        build_fixed_group_frame_packets_into(
+            &prev_keys,
+            &special_keys,
+            &prev_bar,
+            &prev_bar,
+            false,
+            &mut packets,
+        );
+        assert_eq!(packets.len(), 4);
+        assert_eq!(packets[0][4], 0x61);
+        assert_eq!(packets[0][8], 0xFF);
+        assert_eq!(packets[1][4], 0x65);
+        assert_eq!(&packets[1][5..8], &[10, 20, 30]);
+        assert_eq!(packets[1][8], 0xFF);
+        assert_eq!(packets[2][4], 0x68);
+        assert_eq!(packets[2][8], 0xFF);
+        assert_eq!(packets[3], build_commit_packet());
+    }
+
+    fn parse_data_packet_leds(pkt: &[u8; 20]) -> Vec<(u8, u8, u8, u8)> {
+        assert_eq!(
+            &pkt[..4],
+            &[0x11, 0xFF, 0x08, 0x1D],
+            "expected HID++ per-key data header 11 ff 08 1d"
+        );
+        let mut leds = Vec::new();
+        let mut slot = 4;
+        while slot < 17 && pkt[slot] != 0xFF {
+            leds.push((pkt[slot], pkt[slot + 1], pkt[slot + 2], pkt[slot + 3]));
+            slot += 4;
+        }
+        assert!(!leds.is_empty(), "empty HID++ data packet");
+        assert_eq!(pkt[slot], 0xFF, "missing 0xFF terminator in data packet");
+        leds
+    }
+
+    fn assert_fixed_group_boundaries(data_packets: &[[u8; 20]]) {
+        let valid_key_slices: Vec<Vec<u8>> = KEYS
+            .chunks(3)
+            .map(|c| c.iter().map(|k| k.id).collect())
+            .collect();
+        let valid_bar_slices: Vec<Vec<u8>> = LIGHT_BAR_ZONES
+            .chunks(3)
+            .map(|c| c.iter().map(|z| z.id).collect())
+            .collect();
+
+        for pkt in data_packets {
+            let leds = parse_data_packet_leds(pkt);
+            let ids: Vec<u8> = leds.iter().map(|&(id, ..)| id).collect();
+            if ids.len() == 1 && is_special_single_led(ids[0]) {
+                assert_eq!(pkt[8], 0xFF, "special single-LED packet must terminate at byte 8");
+                continue;
+            }
+            let matches_key_chunk = valid_key_slices.iter().any(|s| s == &ids);
+            let matches_bar_chunk = valid_bar_slices.iter().any(|s| s == &ids);
+            assert!(
+                matches_key_chunk || matches_bar_chunk,
+                "packet IDs {ids:02X?} do not match any fixed 3-LED slice from KEYS/LIGHT_BAR_ZONES"
+            );
+        }
+    }
+
+    fn has_nonzero_rgb(data_packets: &[[u8; 20]]) -> bool {
+        data_packets.iter().any(|pkt| {
+            parse_data_packet_leds(pkt)
+                .into_iter()
+                .any(|(_, r, g, b)| r != 0 || g != 0 || b != 0)
+        })
+    }
+
+    #[test]
+    fn test_reactive_ripple_raw_hid_payload_changes_and_commits() {
+        let mut state = KeyboardState::new();
+        state.set_all_mode(crate::state::LedMode::ReactiveRipple);
+
+        let mut init_keys = Vec::with_capacity(KEYS.len());
+        let mut init_bar = Vec::with_capacity(LIGHT_BAR_ZONES.len());
+        let mut init_packets = Vec::new();
+        state.fill_frame_snapshot(&mut init_keys, &mut init_bar);
+        build_fixed_group_frame_packets_into(
+            &[],
+            &init_keys,
+            &[],
+            &init_bar,
+            true,
+            &mut init_packets,
+        );
+        assert_eq!(init_packets.last(), Some(&build_commit_packet()));
+
+        // Trigger Space (index 40) and capture frame 1 (t = 0).
+        state.trigger_ripple_key(40);
+        let mut frame1_keys = Vec::with_capacity(KEYS.len());
+        let mut frame1_bar = Vec::with_capacity(LIGHT_BAR_ZONES.len());
+        let mut frame1_packets = Vec::new();
+        state.fill_frame_snapshot(&mut frame1_keys, &mut frame1_bar);
+        build_fixed_group_frame_packets_into(
+            &init_keys,
+            &frame1_keys,
+            &init_bar,
+            &frame1_bar,
+            false,
+            &mut frame1_packets,
+        );
+
+        assert!(
+            frame1_packets.len() >= 2,
+            "frame 1 must emit at least one data packet plus commit"
+        );
+        assert_eq!(frame1_packets.last(), Some(&build_commit_packet()));
+        let f1_data = &frame1_packets[..frame1_packets.len() - 1];
+        assert_fixed_group_boundaries(f1_data);
+        assert!(
+            has_nonzero_rgb(f1_data),
+            "frame 1 raw HID++ data packets must contain non-zero RGB bytes"
+        );
+
+        // Advance 0.20s and capture frame 2 (t = 0.20s).
+        state.advance_effects(0.20);
+        let mut frame2_keys = Vec::with_capacity(KEYS.len());
+        let mut frame2_bar = Vec::with_capacity(LIGHT_BAR_ZONES.len());
+        let mut frame2_packets = Vec::new();
+        state.fill_frame_snapshot(&mut frame2_keys, &mut frame2_bar);
+        build_fixed_group_frame_packets_into(
+            &frame1_keys,
+            &frame2_keys,
+            &frame1_bar,
+            &frame2_bar,
+            false,
+            &mut frame2_packets,
+        );
+
+        assert!(
+            frame2_packets.len() >= 2,
+            "frame 2 must emit at least one data packet plus commit"
+        );
+        assert_eq!(frame2_packets.last(), Some(&build_commit_packet()));
+        let f2_data = &frame2_packets[..frame2_packets.len() - 1];
+        assert_fixed_group_boundaries(f2_data);
+        assert!(
+            has_nonzero_rgb(f2_data),
+            "frame 2 raw HID++ data packets must contain non-zero RGB bytes"
+        );
+        assert_ne!(
+            frame1_packets, frame2_packets,
+            "raw HID++ payloads must change between ripple frame 1 (t=0) and frame 2 (t=0.20s)"
+        );
+    }
+
+    #[test]
+    fn test_starlight_raw_hid_payload_changes_and_commits() {
+        let mut state = KeyboardState::new();
+        state.set_all_mode(crate::state::LedMode::Starlight);
+
+        let mut prev_keys = Vec::with_capacity(KEYS.len());
+        let mut prev_bar = Vec::with_capacity(LIGHT_BAR_ZONES.len());
+        let mut curr_keys = Vec::with_capacity(KEYS.len());
+        let mut curr_bar = Vec::with_capacity(LIGHT_BAR_ZONES.len());
+        let mut packets = Vec::new();
+
+        state.fill_frame_snapshot(&mut prev_keys, &mut prev_bar);
+        build_fixed_group_frame_packets_into(
+            &[],
+            &prev_keys,
+            &[],
+            &prev_bar,
+            true,
+            &mut packets,
+        );
+        assert!(packets.len() >= 2);
+        assert_eq!(packets.last(), Some(&build_commit_packet()));
+        assert!(
+            has_nonzero_rgb(&packets[..packets.len() - 1]),
+            "initial starlight frame must contain non-zero RGB bytes"
+        );
+
+        let mut frame_snapshots: Vec<Vec<[u8; 20]>> = Vec::with_capacity(3);
+        for step in 1..=3 {
+            // Advance 0.25s across realistic 50 ms ticks so newly spawned stars
+            // age past birth_secs (age=0 -> sin²(0)=0) and visibly fade.
+            for _ in 0..5 {
+                state.advance_effects(0.05);
+            }
+            state.fill_frame_snapshot(&mut curr_keys, &mut curr_bar);
+            build_fixed_group_frame_packets_into(
+                &prev_keys,
+                &curr_keys,
+                &prev_bar,
+                &curr_bar,
+                false,
+                &mut packets,
+            );
+
+            assert!(
+                packets.len() >= 2,
+                "starlight frame {step} must emit data packets plus commit"
+            );
+            assert_eq!(
+                packets.last(),
+                Some(&build_commit_packet()),
+                "starlight frame {step} must end with commit 11 ff 08 7d"
+            );
+            let data = &packets[..packets.len() - 1];
+            assert_fixed_group_boundaries(data);
+            assert!(
+                has_nonzero_rgb(data),
+                "starlight frame {step} must contain non-zero RGB bytes"
+            );
+            frame_snapshots.push(packets.clone());
+
+            std::mem::swap(&mut prev_keys, &mut curr_keys);
+            std::mem::swap(&mut prev_bar, &mut curr_bar);
+        }
+
+        assert_ne!(
+            frame_snapshots[0], frame_snapshots[1],
+            "raw HID++ payloads must change between starlight frame 1 and frame 2"
+        );
+        assert_ne!(
+            frame_snapshots[1], frame_snapshots[2],
+            "raw HID++ payloads must change between starlight frame 2 and frame 3"
         );
     }
 }
