@@ -122,8 +122,16 @@ G316X/
 
 ---
 
+## Credits & Acknowledgments
+
+Hardware LED IDs, key coordinates, and the HID++ RGB protocol reference in `Logitech_G316_X_98.js`, `src/layout.rs`, and `src/hid_backend.rs` are derived from the unofficial community plugin by **[purrk0t](https://github.com/purrk0t)**:
+
+- **Repository:** https://github.com/purrk0t/g316x-signalrgb-plugin (`v2.0.0`, **MIT License**, `Copyright (c) 2026 purrk0t`)
+
+---
+
 ## License & Disclaimer
 
-Distributed under the **MIT License**.
+Distributed under the **MIT License** — see [LICENSE](LICENSE) for full license text and third-party notices.
 
-> **Disclaimer:** This is an unofficial community project and is not affiliated with, endorsed by, or supported by Logitech. All trademarks belong to their respective owners.
+> **Disclaimer:** This is an unofficial community project and is not affiliated with, endorsed by, or supported by Logitech or SignalRGB. All trademarks belong to their respective owners.

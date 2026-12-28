@@ -19,3 +19,18 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+Third-Party Notices
+
+This repository includes `Logitech_G316_X_98.js` (v2.0.0) and hardware/protocol
+definitions derived from it in `src/layout.rs` and `src/hid_backend.rs`:
+
+Logitech G316 X 98 - SignalRGB Community Plugin
+Repository: https://github.com/purrk0t/g316x-signalrgb-plugin
+Copyright (c) 2026 purrk0t
+SPDX-License-Identifier: MIT
+
+Licensed under the MIT License; the above permission notice and disclaimer
+apply equally to the referenced third-party plugin and derived definitions.
