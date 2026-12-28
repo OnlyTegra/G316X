@@ -29,7 +29,7 @@ use crate::ipc::{IpcController, IpcSideEffect};
 use crate::state::KeyboardState;
 use crate::tray::{TrayCommand, TrayService};
 
-pub const APP_WINDOW_TITLE: &str = "Logitech G316 X 98";
+pub const APP_WINDOW_TITLE: &str = concat!("Logitech G316 X 98 v", env!("CARGO_PKG_VERSION"));
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 

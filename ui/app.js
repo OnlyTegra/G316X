@@ -389,6 +389,13 @@
       }
     }
     updateHeaderPills(appState);
+    if (appState && appState.metadata && appState.metadata.version) {
+      var verTag = document.getElementById("hdr-version-tag");
+      if (verTag) {
+        var verStr = "v" + String(appState.metadata.version).replace(/^v/i, "");
+        if (verTag.textContent !== verStr) verTag.textContent = verStr;
+      }
+    }
     handleNotice(appState);
     renderActiveTab();
   };

@@ -476,7 +476,9 @@
 
     // Card 3 – Informazioni Applicazione
     var meta = state.metadata || {};
-    refs.metaVersion.textContent = meta.version || "—";
+    refs.metaVersion.textContent = meta.version
+      ? "v" + String(meta.version).replace(/^v/i, "")
+      : "—";
     refs.metaDeveloper.textContent = meta.developer || "—";
     refs.metaHardware.textContent = meta.hardware || "—";
 
