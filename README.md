@@ -9,6 +9,7 @@ Built with **Rust** (`tao` + `wry` + `hidapi`) and an embedded, 100% offline **H
 ## Features
 
 - **Per-Key & Light Bar Control:** Real-time control of all **97 RGB keys** and the **30-zone front LED diffuser bar** directly over Logitech HID++ (`VID 0x046D`, `PID 0xC36B`).
+- **Low-CPU Event-Driven HID++ Engine:** G HUB-style diffing pipeline only transmits changed LED packets, keeping CPU and USB traffic near zero when lighting is static or idle.
 - **Lighting Modes:**
   - **Static Color** with native color picker, HEX input, R/G/B sliders, and 8 quick presets.
   - **Synchronized Rainbow** with adjustable animation speed (`5–360 °/s`).
@@ -25,11 +26,20 @@ Built with **Rust** (`tao` + `wry` + `hidapi`) and an embedded, 100% offline **H
 
 ## Screenshots
 
-<!-- Place screenshots inside docs/screenshots/ and update links -->
+### Dashboard
+Live connection status, AFK/idle state, mini-keyboard preview, static/rainbow breakdown, and quick profile save/load.
 
-| Dashboard | Lights Studio | Settings |
-| :---: | :---: | :---: |
-| ![Dashboard](docs/screenshots/dashboard.png) | ![Lights Studio](docs/screenshots/lights.png) | ![Settings](docs/screenshots/settings.png) |
+![Dashboard](docs/screenshots/dashboard.png)
+
+### Lights Studio
+Interactive 97-key + 30-zone LED bar map with click/multi-select, marquee selection, static color picker, presets, and synchronized rainbow controls.
+
+![Lights Studio](docs/screenshots/lights.png)
+
+### Settings
+Windows autostart configuration, Auto-AFK idle handoff timeout, and application/hardware info.
+
+![Settings](docs/screenshots/settings.png)
 
 ---
 

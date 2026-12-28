@@ -1,5 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -165,6 +168,69 @@ pub fn hsv_to_rgb(h_deg: f32, s: f32, v: f32) -> RgbColor {
     RgbColor::new(to_u8(r1), to_u8(g1), to_u8(b1))
 }
 
+/// Event-driven wakeup signal shared between state mutators and the HID render worker.
+#[derive(Debug)]
+pub struct RenderSignal {
+    seq: AtomicU64,
+    mutex: Mutex<()>,
+    cv: Condvar,
+}
+
+impl Default for RenderSignal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RenderSignal {
+    pub fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            mutex: Mutex::new(()),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub fn notify(&self) {
+        let _guard = self.mutex.lock().unwrap_or_else(|p| p.into_inner());
+        self.seq.fetch_add(1, Ordering::Release);
+        self.cv.notify_one();
+    }
+
+    pub fn current_seq(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    pub fn wait_timeout_since(&self, seen_seq: u64, timeout: Duration) -> u64 {
+        let current = self.current_seq();
+        if current != seen_seq || timeout.is_zero() {
+            return current;
+        }
+
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.mutex.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            let latest = self.current_seq();
+            if latest != seen_seq {
+                return latest;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return latest;
+            }
+            let (new_guard, wait_res) = self
+                .cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|p| p.into_inner());
+            guard = new_guard;
+            let latest = self.current_seq();
+            if latest != seen_seq || wait_res.timed_out() {
+                return latest;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct KeyboardState {
     key_modes: Vec<LedMode>,
@@ -177,6 +243,7 @@ pub struct KeyboardState {
     config_revision: u64,
     connection: ConnectionInfo,
     reconnect_requested: bool,
+    render_signal: Arc<RenderSignal>,
 }
 
 impl Default for KeyboardState {
@@ -199,7 +266,12 @@ impl KeyboardState {
             config_revision: 0,
             connection: ConnectionInfo::default(),
             reconnect_requested: false,
+            render_signal: Arc::new(RenderSignal::new()),
         }
+    }
+
+    pub fn render_signal(&self) -> Arc<RenderSignal> {
+        Arc::clone(&self.render_signal)
     }
 
     pub fn language(&self) -> &str {
@@ -221,7 +293,7 @@ impl KeyboardState {
         }
     }
 
-    pub fn set_mode(&mut self, target: LedIndex, mode: LedMode) {
+    fn set_mode_inner(&mut self, target: LedIndex, mode: LedMode) -> bool {
         let changed = match target {
             LedIndex::Key(idx) => match self.key_modes.get_mut(idx) {
                 Some(slot) if *slot != mode => {
@@ -241,11 +313,24 @@ impl KeyboardState {
         if changed {
             self.config_revision = self.config_revision.saturating_add(1);
         }
+        changed
+    }
+
+    pub fn set_mode(&mut self, target: LedIndex, mode: LedMode) {
+        if self.set_mode_inner(target, mode) {
+            self.render_signal.notify();
+        }
     }
 
     pub fn set_mode_for_many(&mut self, targets: &[LedIndex], mode: LedMode) {
+        let mut any_changed = false;
         for &target in targets {
-            self.set_mode(target, mode);
+            if self.set_mode_inner(target, mode) {
+                any_changed = true;
+            }
+        }
+        if any_changed {
+            self.render_signal.notify();
         }
     }
 
@@ -253,6 +338,7 @@ impl KeyboardState {
         self.key_modes.fill(LedMode::Rainbow);
         self.light_bar_modes.fill(LedMode::Rainbow);
         self.config_revision = self.config_revision.saturating_add(1);
+        self.render_signal.notify();
     }
 
     pub fn has_any_rainbow(&self) -> bool {
@@ -297,6 +383,7 @@ impl KeyboardState {
             if (clamped - self.rainbow_speed_deg_per_sec).abs() > f32::EPSILON {
                 self.rainbow_speed_deg_per_sec = clamped;
                 self.config_revision = self.config_revision.saturating_add(1);
+                self.render_signal.notify();
             }
         }
     }
@@ -309,6 +396,7 @@ impl KeyboardState {
         if self.afk_enabled != enabled {
             self.afk_enabled = enabled;
             self.config_revision = self.config_revision.saturating_add(1);
+            self.render_signal.notify();
         }
     }
 
@@ -321,6 +409,7 @@ impl KeyboardState {
         if self.afk_timeout_secs != clamped {
             self.afk_timeout_secs = clamped;
             self.config_revision = self.config_revision.saturating_add(1);
+            self.render_signal.notify();
         }
     }
 
@@ -335,6 +424,7 @@ impl KeyboardState {
 
     pub fn request_reconnect(&mut self) {
         self.reconnect_requested = true;
+        self.render_signal.notify();
     }
 
     pub fn take_reconnect_request(&mut self) -> bool {
@@ -405,12 +495,17 @@ impl KeyboardState {
         }
     }
 
-    /// Builds the exact ordered per-key (97) and light bar (30) color snapshots.
-    pub fn build_frame_snapshot(&self) -> (Vec<LedColorUpdate>, Vec<LedColorUpdate>) {
-        let mut key_updates = Vec::with_capacity(KEYS.len());
+    /// Fills the caller's pre-allocated buffers with the exact ordered per-key (97)
+    /// and light bar (30) color snapshots without heap allocation.
+    pub fn fill_frame_snapshot(
+        &self,
+        key_out: &mut Vec<LedColorUpdate>,
+        bar_out: &mut Vec<LedColorUpdate>,
+    ) {
+        key_out.clear();
         for (idx, key_def) in KEYS.iter().enumerate() {
             let color = self.resolve_color(LedIndex::Key(idx));
-            key_updates.push(LedColorUpdate {
+            key_out.push(LedColorUpdate {
                 id: key_def.id,
                 r: color.r,
                 g: color.g,
@@ -418,17 +513,23 @@ impl KeyboardState {
             });
         }
 
-        let mut bar_updates = Vec::with_capacity(LIGHT_BAR_ZONES.len());
+        bar_out.clear();
         for (idx, zone_def) in LIGHT_BAR_ZONES.iter().enumerate() {
             let color = self.resolve_color(LedIndex::LightBar(idx));
-            bar_updates.push(LedColorUpdate {
+            bar_out.push(LedColorUpdate {
                 id: zone_def.id,
                 r: color.r,
                 g: color.g,
                 b: color.b,
             });
         }
+    }
 
+    /// Builds the exact ordered per-key (97) and light bar (30) color snapshots.
+    pub fn build_frame_snapshot(&self) -> (Vec<LedColorUpdate>, Vec<LedColorUpdate>) {
+        let mut key_updates = Vec::with_capacity(KEYS.len());
+        let mut bar_updates = Vec::with_capacity(LIGHT_BAR_ZONES.len());
+        self.fill_frame_snapshot(&mut key_updates, &mut bar_updates);
         (key_updates, bar_updates)
     }
 
@@ -533,6 +634,7 @@ impl KeyboardState {
         }
 
         self.config_revision = self.config_revision.saturating_add(1);
+        self.render_signal.notify();
         Ok(())
     }
 
