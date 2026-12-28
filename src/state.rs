@@ -1,0 +1,803 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::layout::{
+    find_key_index_by_id, find_light_bar_index_by_id, CANVAS_WIDTH, KEYS, KEY_COUNT,
+    LIGHT_BAR_COUNT, LIGHT_BAR_ZONES,
+};
+
+const DEFAULT_COLOR: (u8, u8, u8) = (0, 170, 255);
+const DEFAULT_RAINBOW_SPEED: f32 = 90.0;
+const MIN_RAINBOW_SPEED: f32 = 5.0;
+const MAX_RAINBOW_SPEED: f32 = 360.0;
+pub const DEFAULT_AFK_TIMEOUT_SECS: u16 = 60;
+pub const MIN_AFK_TIMEOUT_SECS: u16 = 10;
+pub const MAX_AFK_TIMEOUT_SECS: u16 = 600;
+const CONFIG_VERSION: u32 = 3;
+const CONFIG_FILE_NAME: &str = "config.json";
+const CONFIG_APP_DIR: &str = "g316x_rgb";
+
+pub fn normalize_language(code: &str) -> &'static str {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "en" => "en",
+        "it" => "it",
+        "es" => "es",
+        "fr" => "fr",
+        "de" => "de",
+        _ => "en",
+    }
+}
+
+fn default_language() -> String {
+    "en".to_string()
+}
+
+fn default_afk_enabled() -> bool {
+    true
+}
+
+fn default_afk_timeout_secs() -> u16 {
+    DEFAULT_AFK_TIMEOUT_SECS
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RgbColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl RgbColor {
+    pub const fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+}
+
+impl Default for RgbColor {
+    fn default() -> Self {
+        Self::new(DEFAULT_COLOR.0, DEFAULT_COLOR.1, DEFAULT_COLOR.2)
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LedMode {
+    Static(u8, u8, u8),
+    Rainbow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LedIndex {
+    Key(usize),
+    LightBar(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LedColorUpdate {
+    pub id: u8,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModeCounts {
+    pub key_static: usize,
+    pub key_rainbow: usize,
+    pub bar_static: usize,
+    pub bar_rainbow: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnectionInfo {
+    pub connected: bool,
+    pub status_message: String,
+    pub last_error: Option<String>,
+    pub conflict_warning: Option<String>,
+    pub frames_sent: u64,
+    pub is_afk: bool,
+    pub idle_secs: u64,
+}
+
+impl Default for ConnectionInfo {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            status_message: "Inizializzazione backend HID++...".to_string(),
+            last_error: None,
+            conflict_warning: None,
+            frames_sent: 0,
+            is_afk: false,
+            idle_secs: 0,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+struct SavedLedEntry {
+    id: u8,
+    name: String,
+    mode: LedMode,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+struct KeyboardConfig {
+    version: u32,
+    #[serde(default = "default_language")]
+    language: String,
+    rainbow_speed_deg_per_sec: f32,
+    #[serde(default = "default_afk_enabled")]
+    afk_enabled: bool,
+    #[serde(default = "default_afk_timeout_secs")]
+    afk_timeout_secs: u16,
+    keys: Vec<SavedLedEntry>,
+    light_bar: Vec<SavedLedEntry>,
+}
+
+/// Converts HSV (`h_deg` in degrees, `s` and `v` in `0.0..=1.0`) to RGB (`u8`).
+pub fn hsv_to_rgb(h_deg: f32, s: f32, v: f32) -> RgbColor {
+    let hue = h_deg.rem_euclid(360.0);
+    let sat = s.clamp(0.0, 1.0);
+    let val = v.clamp(0.0, 1.0);
+
+    let c = val * sat;
+    let sector = hue / 60.0;
+    let x = c * (1.0 - ((sector.rem_euclid(2.0)) - 1.0).abs());
+    let m = val - c;
+
+    let (r1, g1, b1) = if hue < 60.0 {
+        (c, x, 0.0)
+    } else if hue < 120.0 {
+        (x, c, 0.0)
+    } else if hue < 180.0 {
+        (0.0, c, x)
+    } else if hue < 240.0 {
+        (0.0, x, c)
+    } else if hue < 300.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+
+    let to_u8 = |chan: f32| -> u8 { ((chan + m) * 255.0).round().clamp(0.0, 255.0) as u8 };
+
+    RgbColor::new(to_u8(r1), to_u8(g1), to_u8(b1))
+}
+
+#[derive(Debug, Clone)]
+pub struct KeyboardState {
+    key_modes: Vec<LedMode>,
+    light_bar_modes: Vec<LedMode>,
+    language: String,
+    rainbow_phase: f32,
+    rainbow_speed_deg_per_sec: f32,
+    afk_enabled: bool,
+    afk_timeout_secs: u16,
+    config_revision: u64,
+    connection: ConnectionInfo,
+    reconnect_requested: bool,
+}
+
+impl Default for KeyboardState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KeyboardState {
+    pub fn new() -> Self {
+        let initial_mode = LedMode::Static(DEFAULT_COLOR.0, DEFAULT_COLOR.1, DEFAULT_COLOR.2);
+        Self {
+            key_modes: vec![initial_mode; KEY_COUNT],
+            light_bar_modes: vec![initial_mode; LIGHT_BAR_COUNT],
+            language: default_language(),
+            rainbow_phase: 0.0,
+            rainbow_speed_deg_per_sec: DEFAULT_RAINBOW_SPEED,
+            afk_enabled: default_afk_enabled(),
+            afk_timeout_secs: DEFAULT_AFK_TIMEOUT_SECS,
+            config_revision: 0,
+            connection: ConnectionInfo::default(),
+            reconnect_requested: false,
+        }
+    }
+
+    pub fn language(&self) -> &str {
+        &self.language
+    }
+
+    pub fn set_language(&mut self, code: &str) {
+        let normalized = normalize_language(code);
+        if self.language != normalized {
+            self.language = normalized.to_string();
+            self.config_revision = self.config_revision.saturating_add(1);
+        }
+    }
+
+    pub fn get_mode(&self, target: LedIndex) -> Option<LedMode> {
+        match target {
+            LedIndex::Key(idx) => self.key_modes.get(idx).copied(),
+            LedIndex::LightBar(idx) => self.light_bar_modes.get(idx).copied(),
+        }
+    }
+
+    pub fn set_mode(&mut self, target: LedIndex, mode: LedMode) {
+        let changed = match target {
+            LedIndex::Key(idx) => match self.key_modes.get_mut(idx) {
+                Some(slot) if *slot != mode => {
+                    *slot = mode;
+                    true
+                }
+                _ => false,
+            },
+            LedIndex::LightBar(idx) => match self.light_bar_modes.get_mut(idx) {
+                Some(slot) if *slot != mode => {
+                    *slot = mode;
+                    true
+                }
+                _ => false,
+            },
+        };
+        if changed {
+            self.config_revision = self.config_revision.saturating_add(1);
+        }
+    }
+
+    pub fn set_mode_for_many(&mut self, targets: &[LedIndex], mode: LedMode) {
+        for &target in targets {
+            self.set_mode(target, mode);
+        }
+    }
+
+    pub fn set_all_rainbow(&mut self) {
+        self.key_modes.fill(LedMode::Rainbow);
+        self.light_bar_modes.fill(LedMode::Rainbow);
+        self.config_revision = self.config_revision.saturating_add(1);
+    }
+
+    pub fn has_any_rainbow(&self) -> bool {
+        self.key_modes.iter().any(|m| matches!(m, LedMode::Rainbow))
+            || self
+                .light_bar_modes
+                .iter()
+                .any(|m| matches!(m, LedMode::Rainbow))
+    }
+
+    pub fn mode_counts(&self) -> ModeCounts {
+        let mut counts = ModeCounts::default();
+        for mode in &self.key_modes {
+            match mode {
+                LedMode::Static(_, _, _) => counts.key_static += 1,
+                LedMode::Rainbow => counts.key_rainbow += 1,
+            }
+        }
+        for mode in &self.light_bar_modes {
+            match mode {
+                LedMode::Static(_, _, _) => counts.bar_static += 1,
+                LedMode::Rainbow => counts.bar_rainbow += 1,
+            }
+        }
+        counts
+    }
+
+    pub fn advance_rainbow(&mut self, dt_secs: f32) {
+        if dt_secs > 0.0 && dt_secs.is_finite() {
+            let delta = dt_secs * self.rainbow_speed_deg_per_sec;
+            self.rainbow_phase = (self.rainbow_phase + delta).rem_euclid(360.0);
+        }
+    }
+
+    pub fn rainbow_speed(&self) -> f32 {
+        self.rainbow_speed_deg_per_sec
+    }
+
+    pub fn set_rainbow_speed(&mut self, speed: f32) {
+        if speed.is_finite() {
+            let clamped = speed.clamp(MIN_RAINBOW_SPEED, MAX_RAINBOW_SPEED);
+            if (clamped - self.rainbow_speed_deg_per_sec).abs() > f32::EPSILON {
+                self.rainbow_speed_deg_per_sec = clamped;
+                self.config_revision = self.config_revision.saturating_add(1);
+            }
+        }
+    }
+
+    pub fn afk_enabled(&self) -> bool {
+        self.afk_enabled
+    }
+
+    pub fn set_afk_enabled(&mut self, enabled: bool) {
+        if self.afk_enabled != enabled {
+            self.afk_enabled = enabled;
+            self.config_revision = self.config_revision.saturating_add(1);
+        }
+    }
+
+    pub fn afk_timeout_secs(&self) -> u16 {
+        self.afk_timeout_secs
+    }
+
+    pub fn set_afk_timeout_secs(&mut self, secs: u16) {
+        let clamped = secs.clamp(MIN_AFK_TIMEOUT_SECS, MAX_AFK_TIMEOUT_SECS);
+        if self.afk_timeout_secs != clamped {
+            self.afk_timeout_secs = clamped;
+            self.config_revision = self.config_revision.saturating_add(1);
+        }
+    }
+
+    pub fn config_revision(&self) -> u64 {
+        self.config_revision
+    }
+
+    pub fn set_activity_status(&mut self, is_afk: bool, idle_secs: u64) {
+        self.connection.is_afk = is_afk;
+        self.connection.idle_secs = idle_secs;
+    }
+
+    pub fn request_reconnect(&mut self) {
+        self.reconnect_requested = true;
+    }
+
+    pub fn take_reconnect_request(&mut self) -> bool {
+        let requested = self.reconnect_requested;
+        self.reconnect_requested = false;
+        requested
+    }
+
+    pub fn connection(&self) -> &ConnectionInfo {
+        &self.connection
+    }
+
+    pub fn set_connection_status(
+        &mut self,
+        connected: bool,
+        status_message: String,
+        last_error: Option<String>,
+    ) {
+        self.connection.connected = connected;
+        self.connection.status_message = status_message;
+        self.connection.last_error = last_error;
+    }
+
+    pub fn set_conflict_warning(&mut self, warning: Option<String>) {
+        self.connection.conflict_warning = warning;
+    }
+
+    pub fn increment_frames_sent(&mut self) {
+        self.connection.frames_sent = self.connection.frames_sent.saturating_add(1);
+    }
+
+    pub fn resolve_color(&self, target: LedIndex) -> RgbColor {
+        match target {
+            LedIndex::Key(idx) => {
+                let mode = self
+                    .key_modes
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(LedMode::Static(0, 0, 0));
+                match mode {
+                    LedMode::Static(r, g, b) => RgbColor::new(r, g, b),
+                    LedMode::Rainbow => {
+                        let max_x = (CANVAS_WIDTH - 1) as f32;
+                        let norm_x = KEYS
+                            .get(idx)
+                            .map(|k| k.canvas_pos.0.min(CANVAS_WIDTH - 1) as f32 / max_x)
+                            .unwrap_or(0.0);
+                        let hue = (self.rainbow_phase + norm_x * 360.0).rem_euclid(360.0);
+                        hsv_to_rgb(hue, 1.0, 1.0)
+                    }
+                }
+            }
+            LedIndex::LightBar(idx) => {
+                let mode = self
+                    .light_bar_modes
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(LedMode::Static(0, 0, 0));
+                match mode {
+                    LedMode::Static(r, g, b) => RgbColor::new(r, g, b),
+                    LedMode::Rainbow => {
+                        let norm_x = idx as f32 / 29.0;
+                        let hue = (self.rainbow_phase + norm_x * 360.0).rem_euclid(360.0);
+                        hsv_to_rgb(hue, 1.0, 1.0)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Builds the exact ordered per-key (97) and light bar (30) color snapshots.
+    pub fn build_frame_snapshot(&self) -> (Vec<LedColorUpdate>, Vec<LedColorUpdate>) {
+        let mut key_updates = Vec::with_capacity(KEYS.len());
+        for (idx, key_def) in KEYS.iter().enumerate() {
+            let color = self.resolve_color(LedIndex::Key(idx));
+            key_updates.push(LedColorUpdate {
+                id: key_def.id,
+                r: color.r,
+                g: color.g,
+                b: color.b,
+            });
+        }
+
+        let mut bar_updates = Vec::with_capacity(LIGHT_BAR_ZONES.len());
+        for (idx, zone_def) in LIGHT_BAR_ZONES.iter().enumerate() {
+            let color = self.resolve_color(LedIndex::LightBar(idx));
+            bar_updates.push(LedColorUpdate {
+                id: zone_def.id,
+                r: color.r,
+                g: color.g,
+                b: color.b,
+            });
+        }
+
+        (key_updates, bar_updates)
+    }
+
+    pub fn default_config_path() -> PathBuf {
+        #[cfg(windows)]
+        {
+            if let Some(dir) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+                return PathBuf::from(dir).join(CONFIG_APP_DIR).join(CONFIG_FILE_NAME);
+            }
+            if let Some(dir) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+                return PathBuf::from(dir).join(CONFIG_APP_DIR).join(CONFIG_FILE_NAME);
+            }
+            match std::env::current_exe() {
+                Ok(exe_path) => match exe_path.parent() {
+                    Some(dir) => dir.join(CONFIG_FILE_NAME),
+                    None => PathBuf::from(CONFIG_FILE_NAME),
+                },
+                Err(_) => PathBuf::from(CONFIG_FILE_NAME),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+                return PathBuf::from(dir).join(CONFIG_APP_DIR).join(CONFIG_FILE_NAME);
+            }
+            if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+                return PathBuf::from(home)
+                    .join(".config")
+                    .join(CONFIG_APP_DIR)
+                    .join(CONFIG_FILE_NAME);
+            }
+            PathBuf::from(CONFIG_FILE_NAME)
+        }
+    }
+
+    pub fn to_json_pretty(&self) -> Result<String, String> {
+        let mut keys = Vec::with_capacity(KEYS.len());
+        for (idx, key_def) in KEYS.iter().enumerate() {
+            let mode = self
+                .key_modes
+                .get(idx)
+                .copied()
+                .unwrap_or(LedMode::Static(DEFAULT_COLOR.0, DEFAULT_COLOR.1, DEFAULT_COLOR.2));
+            keys.push(SavedLedEntry {
+                id: key_def.id,
+                name: key_def.name.to_string(),
+                mode,
+            });
+        }
+
+        let mut light_bar = Vec::with_capacity(LIGHT_BAR_ZONES.len());
+        for (idx, zone_def) in LIGHT_BAR_ZONES.iter().enumerate() {
+            let mode = self
+                .light_bar_modes
+                .get(idx)
+                .copied()
+                .unwrap_or(LedMode::Static(DEFAULT_COLOR.0, DEFAULT_COLOR.1, DEFAULT_COLOR.2));
+            light_bar.push(SavedLedEntry {
+                id: zone_def.id,
+                name: zone_def.name.to_string(),
+                mode,
+            });
+        }
+
+        let config = KeyboardConfig {
+            version: CONFIG_VERSION,
+            language: self.language.clone(),
+            rainbow_speed_deg_per_sec: self.rainbow_speed_deg_per_sec,
+            afk_enabled: self.afk_enabled,
+            afk_timeout_secs: self.afk_timeout_secs,
+            keys,
+            light_bar,
+        };
+
+        serde_json::to_string_pretty(&config)
+            .map_err(|err| format!("Errore serializzazione JSON: {err}"))
+    }
+
+    pub fn load_from_json_str(&mut self, raw: &str, source_label: &str) -> Result<(), String> {
+        let config: KeyboardConfig = serde_json::from_str(raw)
+            .map_err(|err| format!("Errore parsing JSON '{source_label}': {err}"))?;
+
+        self.set_language(&config.language);
+        self.set_rainbow_speed(config.rainbow_speed_deg_per_sec);
+        self.set_afk_enabled(config.afk_enabled);
+        self.set_afk_timeout_secs(config.afk_timeout_secs);
+
+        for entry in config.keys {
+            if let Some(idx) = find_key_index_by_id(entry.id) {
+                if let Some(slot) = self.key_modes.get_mut(idx) {
+                    *slot = entry.mode;
+                }
+            }
+        }
+
+        for entry in config.light_bar {
+            if let Some(idx) = find_light_bar_index_by_id(entry.id) {
+                if let Some(slot) = self.light_bar_modes.get_mut(idx) {
+                    *slot = entry.mode;
+                }
+            }
+        }
+
+        self.config_revision = self.config_revision.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
+        let json = self.to_json_pretty()?;
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|err| format!("Impossibile creare la cartella configurazione: {err}"))?;
+            }
+        }
+
+        let tmp_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| format!(".{n}.tmp"))
+            .unwrap_or_else(|| ".config.json.tmp".to_string());
+        let tmp_path = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+            _ => PathBuf::from(tmp_name),
+        };
+
+        if let Err(err) = fs::write(&tmp_path, json.as_bytes()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Errore scrittura file temporaneo '{}': {err}",
+                tmp_path.display()
+            ));
+        }
+
+        if fs::rename(&tmp_path, path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            fs::write(path, json.as_bytes())
+                .map_err(|err| format!("Errore scrittura file '{}': {err}", path.display()))?;
+        }
+
+        Ok(())
+    }
+
+    pub fn load_from_file(&mut self, path: &Path) -> Result<(), String> {
+        let raw = fs::read_to_string(path)
+            .map_err(|err| format!("Errore lettura file '{}': {err}", path.display()))?;
+        self.load_from_json_str(&raw, &path.display().to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_canvas_dimensions_match_layout() {
+        assert_eq!(CANVAS_WIDTH, 21);
+        assert_eq!(crate::layout::CANVAS_HEIGHT, 6);
+        for key in &KEYS {
+            assert!(key.canvas_pos.0 < CANVAS_WIDTH);
+            assert!(key.canvas_pos.1 < crate::layout::CANVAS_HEIGHT);
+        }
+    }
+
+    #[test]
+    fn test_hsv_to_rgb_primary_colors() {
+        assert_eq!(hsv_to_rgb(0.0, 1.0, 1.0), RgbColor::new(255, 0, 0));
+        assert_eq!(hsv_to_rgb(120.0, 1.0, 1.0), RgbColor::new(0, 255, 0));
+        assert_eq!(hsv_to_rgb(240.0, 1.0, 1.0), RgbColor::new(0, 0, 255));
+        assert_eq!(hsv_to_rgb(360.0, 1.0, 1.0), RgbColor::new(255, 0, 0));
+        assert_eq!(hsv_to_rgb(180.0, 0.0, 0.5), RgbColor::new(128, 128, 128));
+    }
+
+    #[test]
+    fn test_mixed_static_and_rainbow_adjacent_elements() {
+        let mut state = KeyboardState::new();
+        state.set_mode(LedIndex::Key(0), LedMode::Static(12, 34, 56));
+        state.set_mode(LedIndex::Key(1), LedMode::Rainbow);
+        state.set_mode(LedIndex::LightBar(0), LedMode::Static(200, 100, 50));
+        state.set_mode(LedIndex::LightBar(1), LedMode::Rainbow);
+
+        let (keys_t0, bar_t0) = state.build_frame_snapshot();
+        assert_eq!(keys_t0.len(), KEY_COUNT);
+        assert_eq!(bar_t0.len(), LIGHT_BAR_COUNT);
+        assert_eq!((keys_t0[0].r, keys_t0[0].g, keys_t0[0].b), (12, 34, 56));
+        assert_eq!((bar_t0[0].r, bar_t0[0].g, bar_t0[0].b), (200, 100, 50));
+
+        let rainbow_key_t0 = (keys_t0[1].r, keys_t0[1].g, keys_t0[1].b);
+        let rainbow_bar_t0 = (bar_t0[1].r, bar_t0[1].g, bar_t0[1].b);
+
+        state.advance_rainbow(1.0);
+        let (keys_t1, bar_t1) = state.build_frame_snapshot();
+        assert_eq!((keys_t1[0].r, keys_t1[0].g, keys_t1[0].b), (12, 34, 56));
+        assert_eq!((bar_t1[0].r, bar_t1[0].g, bar_t1[0].b), (200, 100, 50));
+        assert_ne!((keys_t1[1].r, keys_t1[1].g, keys_t1[1].b), rainbow_key_t0);
+        assert_ne!((bar_t1[1].r, bar_t1[1].g, bar_t1[1].b), rainbow_bar_t0);
+    }
+
+    #[test]
+    fn test_set_all_rainbow() {
+        let mut state = KeyboardState::new();
+        state.set_all_rainbow();
+        for idx in 0..KEY_COUNT {
+            assert_eq!(state.get_mode(LedIndex::Key(idx)), Some(LedMode::Rainbow));
+        }
+        for idx in 0..LIGHT_BAR_COUNT {
+            assert_eq!(
+                state.get_mode(LedIndex::LightBar(idx)),
+                Some(LedMode::Rainbow)
+            );
+        }
+    }
+
+    #[test]
+    fn test_json_roundtrip() {
+        let mut state = KeyboardState::new();
+        state.set_rainbow_speed(145.5);
+        state.set_mode(LedIndex::Key(5), LedMode::Static(255, 10, 20));
+        state.set_mode(LedIndex::Key(88), LedMode::Rainbow);
+        state.set_mode(LedIndex::LightBar(0), LedMode::Static(5, 250, 120));
+        state.set_mode(LedIndex::LightBar(29), LedMode::Rainbow);
+
+        let path = std::env::temp_dir().join("g316x_state_roundtrip_test.json");
+        let save_res = state.save_to_file(&path);
+        assert!(save_res.is_ok());
+
+        let mut loaded = KeyboardState::new();
+        let load_res = loaded.load_from_file(&path);
+        let _ = fs::remove_file(&path);
+        assert!(load_res.is_ok());
+
+        assert!((loaded.rainbow_speed() - 145.5).abs() < 0.01);
+        assert_eq!(
+            loaded.get_mode(LedIndex::Key(5)),
+            Some(LedMode::Static(255, 10, 20))
+        );
+        assert_eq!(loaded.get_mode(LedIndex::Key(88)), Some(LedMode::Rainbow));
+        assert_eq!(
+            loaded.get_mode(LedIndex::LightBar(0)),
+            Some(LedMode::Static(5, 250, 120))
+        );
+        assert_eq!(
+            loaded.get_mode(LedIndex::LightBar(29)),
+            Some(LedMode::Rainbow)
+        );
+    }
+
+    #[test]
+    fn test_afk_config_revision_and_backward_compat() {
+        let mut state = KeyboardState::new();
+        assert!(state.afk_enabled());
+        assert_eq!(state.afk_timeout_secs(), DEFAULT_AFK_TIMEOUT_SECS);
+        assert!(!state.has_any_rainbow());
+        let rev0 = state.config_revision();
+
+        state.set_afk_timeout_secs(1);
+        assert_eq!(state.afk_timeout_secs(), MIN_AFK_TIMEOUT_SECS);
+        state.set_afk_timeout_secs(9999);
+        assert_eq!(state.afk_timeout_secs(), MAX_AFK_TIMEOUT_SECS);
+        state.set_afk_enabled(false);
+        assert!(!state.afk_enabled());
+        assert!(state.config_revision() > rev0);
+
+        state.set_mode(LedIndex::Key(0), LedMode::Rainbow);
+        assert!(state.has_any_rainbow());
+
+        let legacy_json = r#"{
+            "version": 1,
+            "rainbow_speed_deg_per_sec": 75.0,
+            "keys": [{ "id": 1, "name": "A", "mode": { "Static": [255, 0, 0] } }],
+            "light_bar": []
+        }"#;
+        let path = std::env::temp_dir().join("g316x_legacy_v1_test.json");
+        assert!(fs::write(&path, legacy_json).is_ok());
+
+        let mut loaded = KeyboardState::new();
+        loaded.set_afk_enabled(false);
+        loaded.set_afk_timeout_secs(120);
+        let res = loaded.load_from_file(&path);
+        let _ = fs::remove_file(&path);
+        assert!(res.is_ok());
+        assert!(loaded.afk_enabled());
+        assert_eq!(loaded.afk_timeout_secs(), DEFAULT_AFK_TIMEOUT_SECS);
+        assert_eq!(loaded.get_mode(LedIndex::Key(0)), Some(LedMode::Static(255, 0, 0)));
+    }
+
+    #[test]
+    fn test_mode_counts_and_lock_free_json() {
+        let mut state = KeyboardState::new();
+        let initial = state.mode_counts();
+        assert_eq!(initial.key_static, KEY_COUNT);
+        assert_eq!(initial.key_rainbow, 0);
+        assert_eq!(initial.bar_static, LIGHT_BAR_COUNT);
+        assert_eq!(initial.bar_rainbow, 0);
+
+        state.set_mode(LedIndex::Key(0), LedMode::Rainbow);
+        state.set_mode(LedIndex::Key(1), LedMode::Rainbow);
+        state.set_mode(LedIndex::LightBar(0), LedMode::Rainbow);
+        let updated = state.mode_counts();
+        assert_eq!(updated.key_static, KEY_COUNT - 2);
+        assert_eq!(updated.key_rainbow, 2);
+        assert_eq!(updated.bar_static, LIGHT_BAR_COUNT - 1);
+        assert_eq!(updated.bar_rainbow, 1);
+
+        let json = state.to_json_pretty();
+        assert!(json.is_ok());
+        let mut restored = KeyboardState::new();
+        assert!(restored
+            .load_from_json_str(&json.unwrap_or_default(), "mem")
+            .is_ok());
+        assert_eq!(restored.mode_counts(), updated);
+    }
+
+    #[test]
+    fn test_language_roundtrip_and_normalization() {
+        let mut state = KeyboardState::new();
+        assert_eq!(state.language(), "en");
+        let rev0 = state.config_revision();
+
+        // Setting same normalized language must not bump revision
+        state.set_language("EN");
+        assert_eq!(state.language(), "en");
+        assert_eq!(state.config_revision(), rev0);
+
+        state.set_language("  It ");
+        assert_eq!(state.language(), "it");
+        assert!(state.config_revision() > rev0);
+
+        for (raw, expected) in [
+            ("en", "en"),
+            ("IT", "it"),
+            ("es", "es"),
+            ("fr", "fr"),
+            ("de", "de"),
+            ("jp", "en"),
+            ("", "en"),
+        ] {
+            assert_eq!(normalize_language(raw), expected);
+        }
+
+        let path = std::env::temp_dir().join("g316x_lang_roundtrip_test.json");
+        assert!(state.save_to_file(&path).is_ok());
+
+        let mut loaded = KeyboardState::new();
+        assert!(loaded.load_from_file(&path).is_ok());
+        let _ = fs::remove_file(&path);
+        assert_eq!(loaded.language(), "it");
+    }
+
+    #[test]
+    fn test_missing_or_corrupt_config_returns_err() {
+        let mut state = KeyboardState::new();
+        let missing = std::env::temp_dir().join("g316x_definitely_missing_config_xyz.json");
+        let _ = fs::remove_file(&missing);
+        assert!(state.load_from_file(&missing).is_err());
+
+        let corrupt = std::env::temp_dir().join("g316x_corrupt_config_test.json");
+        assert!(fs::write(&corrupt, "{ not valid json").is_ok());
+        assert!(state.load_from_file(&corrupt).is_err());
+        let _ = fs::remove_file(&corrupt);
+    }
+
+    #[test]
+    fn test_default_config_path_ends_with_config_json() {
+        let path = KeyboardState::default_config_path();
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some(CONFIG_FILE_NAME)
+        );
+    }
+}

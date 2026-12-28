@@ -1,0 +1,30 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Node / JS
+node_modules/
+npm-debug.log*
+
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Logs, temp & local runtime config
+*.log
+*.tmp
+*.bak
+*.swp
+*~
+g316x_debug.log
+g316x_config.json
+config.json
+
+# OS / Editor / Local tooling
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.agents/
