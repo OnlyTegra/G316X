@@ -2,8 +2,8 @@ use std::path::Path;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const APP_DEVELOPER: &str = "Tegra";
-/// Centralized placeholder URL for the GitHub repository (edit this single constant when published).
-pub const GITHUB_REPO_URL: &str = "https://github.com/Tegra/g316x-rgb";
+/// Centralized URL for the GitHub repository.
+pub const GITHUB_REPO_URL: &str = "https://github.com/OnlyTegra/G316X";
 
 pub const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub const RUN_VALUE_NAME: &str = "LogitechG316XRGB";

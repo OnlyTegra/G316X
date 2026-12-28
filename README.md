@@ -47,7 +47,7 @@ Built with **Rust** (`tao` + `wry` + `hidapi`) and an embedded, 100% offline **H
 
 ```bash
 # Clone the repository
-git clone <repository-url>
+git clone https://github.com/OnlyTegra/G316X.git
 cd G316X
 
 # Run in debug mode
