@@ -5,6 +5,9 @@ A lightweight, native desktop application for real-time **per-key RGB** and **30
 Built with **Rust** (`tao` + `wry` + `hidapi`) and an embedded, 100% offline **HTML/CSS/JS** interface rendered via Microsoft Edge WebView2 (Windows) or WebKitGTK (Linux).
 
 ---
+> [!WARNING]
+> **Logitech G HUB must be running** in the background for lighting effects to work.
+> Because the Logitech G LED SDK takes control globally, other G HUB devices (e.g. mice) may lose their lighting while this app is active. To prevent this, enable **On-Board Memory Mode** on those devices in G HUB.
 
 ## Features
 
