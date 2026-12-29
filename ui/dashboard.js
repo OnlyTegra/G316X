@@ -1,935 +1,595 @@
 (function () {
   "use strict";
 
-  window.G316X = window.G316X || {};
+  var G = (window.G316X = window.G316X || {});
 
-  const MAX_SWATCHES = 12;
-  const DEFAULT_KB_ASPECT = "21.25 / 6.25";
+  var DEFAULT_KB_ASPECT = "21.25 / 6.25";
+  var MODE_ORDER = [
+    "static",
+    "rainbow",
+    "rainbowFull",
+    "starlight",
+    "reactiveRipple",
+    "breathing",
+    "aurora",
+    "heatmap",
+    "scanner",
+  ];
 
-  function sendIpc(cmd) {
-    if (window.G316X && typeof window.G316X.sendIpc === "function") {
-      window.G316X.sendIpc(cmd);
-    }
-  }
-
-  function t(key, params) {
-    if (window.G316X_I18N && typeof window.G316X_I18N.t === "function") {
-      return window.G316X_I18N.t(key, params);
-    }
-    return key;
-  }
-
-  function getLang() {
-    if (window.G316X_I18N && typeof window.G316X_I18N.getLanguage === "function") {
-      return window.G316X_I18N.getLanguage();
-    }
-    return "en";
-  }
-
-  function switchTab(tabId) {
-    if (window.G316X && typeof window.G316X.switchTab === "function") {
-      window.G316X.switchTab(tabId);
-    }
-  }
-
-  function icon(paths, size, strokeWidth) {
-    if (window.G316X && typeof window.G316X.createSvgIcon === "function") {
-      return window.G316X.createSvgIcon(paths, size || 15, strokeWidth || 1.7);
-    }
-    return document.createTextNode("");
-  }
-
-  function rgbToHex(r, g, b) {
-    if (window.G316X && typeof window.G316X.rgbToHex === "function") {
-      return window.G316X.rgbToHex(r, g, b);
-    }
-    const toHex = function (v) {
-      return Math.max(0, Math.min(255, v | 0)).toString(16).padStart(2, "0");
-    };
-    return ("#" + toHex(r) + toHex(g) + toHex(b)).toUpperCase();
-  }
+  function sendIpc(cmd) { if (G.sendIpc) G.sendIpc(cmd); }
+  function t(key, params) { return window.G316X_I18N ? window.G316X_I18N.t(key, params) : key; }
+  function switchTab(tabId) { if (G.switchTab) G.switchTab(tabId, true); }
+  function makeIcon(paths, size) { return G.createSvgIcon ? G.createSvgIcon(paths, size || 14, 1.75) : document.createTextNode(""); }
+  function unpackRgb(p) { return G.unpackRgb ? G.unpackRgb(p) : [(p >>> 16) & 255, (p >>> 8) & 255, p & 255]; }
+  function packRgb(r, g, b) { return G.packRgb ? G.packRgb(r, g, b) : (((r & 255) << 16) | ((g & 255) << 8) | (b & 255)) >>> 0; }
 
   function el(tag, className, text) {
-    const node = document.createElement(tag);
+    var node = document.createElement(tag);
     if (className) node.className = className;
     if (text !== undefined && text !== null) node.textContent = text;
     return node;
   }
 
   function setTextIfChanged(node, text) {
-    if (node.textContent !== text) {
-      node.textContent = text;
-    }
+    if (node && node.textContent !== text) node.textContent = text;
   }
 
   function formatInt(value) {
-    const num = Number.isFinite(value) ? Math.floor(value) : 0;
-    try {
-      return num.toLocaleString(getLang());
-    } catch (_) {
-      return String(num);
-    }
+    var num = Number.isFinite(value) ? Math.floor(value) : 0;
+    try { return num.toLocaleString(G.getLanguage ? G.getLanguage() : "en"); }
+    catch (_) { return String(num); }
   }
 
-  function clampByte(v) {
-    const n = Number(v);
-    if (!Number.isFinite(n)) return 0;
-    return Math.max(0, Math.min(255, Math.round(n)));
-  }
-
-  function makeIconButton(className, label, iconPaths, onClick) {
-    const btn = el("button", className);
-    btn.type = "button";
-    btn.appendChild(icon(iconPaths, 14, 1.75));
-    const span = el("span", "", label);
-    btn.appendChild(span);
-    btn._labelEl = span;
-    if (onClick) btn.addEventListener("click", onClick);
-    return btn;
-  }
-
-  function makeAlert(variantClass, iconPaths) {
-    const box = el("div", "alert " + variantClass);
-    box.style.display = "none";
-    const icoWrap = el("span", "alert-icon");
-    icoWrap.appendChild(icon(iconPaths, 14, 1.75));
-    const textSpan = el("span", "alert-text", "");
-    box.appendChild(icoWrap);
-    box.appendChild(textSpan);
-    return { root: box, iconWrap: icoWrap, text: textSpan, lastKind: "" };
-  }
-
-  function setFeedbackAlert(alertRef, message, isErr) {
-    if (!message) {
-      alertRef.root.style.display = "none";
-      return;
-    }
-    alertRef.root.style.display = "";
-    alertRef.root.classList.toggle("alert-err", isErr);
-    alertRef.root.classList.toggle("alert-ok", !isErr);
-    const kind = isErr ? "err" : "ok";
-    if (alertRef.lastKind !== kind) {
-      alertRef.lastKind = kind;
-      alertRef.iconWrap.textContent = "";
-      alertRef.iconWrap.appendChild(
-        icon(
-          isErr
-            ? [
-                { tag: "path", d: "M8 2 1.8 13h12.4L8 2z" },
-                { tag: "path", d: "M8 6.2v3.2" },
-                { tag: "circle", cx: 8, cy: 11.2, r: 0.5, fill: "currentColor", stroke: "none" },
-              ]
-            : [
-                { tag: "circle", cx: 8, cy: 8, r: 6 },
-                { tag: "path", d: "m5.5 8.1 1.7 1.7 3.3-3.5" },
-              ],
-          14,
-          1.75
-        )
-      );
-    }
-    setTextIfChanged(alertRef.text, String(message));
-  }
-
-  function applyLiveColorStyle(node, color, isRainbow) {
-    const r = Array.isArray(color) && color.length >= 3 ? clampByte(color[0]) : 0;
-    const g = Array.isArray(color) && color.length >= 3 ? clampByte(color[1]) : 0;
-    const b = Array.isArray(color) && color.length >= 3 ? clampByte(color[2]) : 0;
-    const peak = Math.max(r, g, b);
-
-    if (peak <= 10) {
-      node.style.backgroundColor = "";
-      node.style.borderColor = isRainbow ? "rgba(255, 255, 255, 0.36)" : "";
-      node.style.boxShadow = "";
-      return;
-    }
-
-    node.style.backgroundColor = "rgb(" + r + ", " + g + ", " + b + ")";
-    node.style.borderColor = isRainbow
-      ? "rgba(255, 255, 255, 0.42)"
-      : "rgba(" + r + ", " + g + ", " + b + ", 0.72)";
-    node.style.boxShadow =
-      "0 0 6px rgba(" + r + ", " + g + ", " + b + ", " + (isRainbow ? "0.35" : "0.26") + ")";
-  }
-
-  function makeStatBox(label, isCompact) {
-    const box = el("div", "dash-stat");
-    const lbl = el("span", "dash-stat-label", label);
-    const val = el(
-      "span",
-      isCompact ? "dash-stat-value is-compact tabular-nums" : "dash-stat-value tabular-nums",
-      "0"
-    );
-    box.appendChild(lbl);
-    box.appendChild(val);
-    return { root: box, label: lbl, value: val };
-  }
-
-  function isDynamicMode(mode) {
-    if (!mode || typeof mode !== "object") return false;
-    return (
-      mode.type === "rainbow" ||
-      mode.type === "rainbowFull" ||
-      mode.type === "starlight" ||
-      mode.type === "reactiveRipple"
-    );
-  }
-
-  function countModes(modes) {
-    let staticCount = 0;
-    let rainbowCount = 0;
-    if (Array.isArray(modes)) {
-      for (let i = 0; i < modes.length; i++) {
-        const m = modes[i];
-        if (!m) continue;
-        if (isDynamicMode(m)) rainbowCount++;
-        else if (m.type === "static") staticCount++;
-      }
-    }
-    return { staticCount: staticCount, rainbowCount: rainbowCount };
-  }
-
-  const ICON_REFRESH = [
+  var ICON_REFRESH = [
     { tag: "path", d: "M13.5 8a5.5 5.5 0 1 1-1.6-3.9" },
     { tag: "path", d: "M13.5 2.5v3h-3" },
   ];
-
-  const ICON_SAVE = [
+  var ICON_SAVE = [
     { tag: "path", d: "M3 2.5h8l2.5 2.5v8a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9.5a1 1 0 0 1 1-1z" },
-    { tag: "path", d: "M5.5 2.5v3.5h4.5V2.5" },
-    { tag: "path", d: "M5 13.5V9.5h6v4" },
+    { tag: "path", d: "M5.5 2.5v3.5h4.5V2.5M5 13.5V9.5h6v4" },
   ];
-
-  const ICON_UPLOAD = [
-    { tag: "path", d: "M8 10.5v-7" },
-    { tag: "path", d: "m5.2 6.3 2.8-2.8 2.8 2.8" },
+  var ICON_UPLOAD = [
+    { tag: "path", d: "M8 10.5v-7M5.2 6.3 8 3.5l2.8 2.8" },
     { tag: "path", d: "M2.5 11.5v1a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1" },
   ];
-
-  const ICON_FOLDER = [
+  var ICON_FOLDER = [
     { tag: "path", d: "M2 4.2a1 1 0 0 1 1-1h3.2l1.4 1.6H13a1 1 0 0 1 1 1v6.2a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V4.2z" },
   ];
-
-  const ICON_WARN = [
+  var ICON_WARN = [
     { tag: "path", d: "M8 2 1.8 13h12.4L8 2z" },
     { tag: "path", d: "M8 6.2v3.2" },
     { tag: "circle", cx: 8, cy: 11.2, r: 0.5, fill: "currentColor", stroke: "none" },
   ];
 
-  const ICON_KEYBOARD = [
-    { tag: "rect", x: 1.5, y: 4, width: 13, height: 8, rx: 1.5 },
-    { tag: "path", d: "M4 7h1M7.5 7h1M11 7h1M4.5 9.5h7" },
-  ];
+  var refs = null;
+  var lastState = null;
+  var lastLayout = null;
+  var i18nBound = false;
 
-  const ICON_CLOCK = [
-    { tag: "circle", cx: 8, cy: 8, r: 6 },
-    { tag: "path", d: "M8 4.8v3.4l2.2 1.4" },
-  ];
+  // Dirty-checking buffers for 60Hz live mini-preview updates
+  var prevKeyColors = new Uint32Array(97);
+  var prevBarColors = new Uint32Array(30);
+  prevKeyColors.fill(0xffffffff);
+  prevBarColors.fill(0xffffffff);
 
-  const ICON_FILE = [
-    { tag: "path", d: "M4 2h5.2l3.3 3.3V13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z" },
-    { tag: "path", d: "M9 2v3.5h3.5" },
-  ];
+  function resetDirtyBuffers() {
+    prevKeyColors.fill(0xffffffff);
+    prevBarColors.fill(0xffffffff);
+  }
 
-  let refs = null;
-  let lastState = null;
-  let lastLayout = null;
-  let i18nBound = false;
-
-  function applyDashboardTranslations() {
-    if (!refs) return;
-    setTextIfChanged(refs.connTitle, t("dash.conn.title"));
-    setTextIfChanged(refs.reconnectBtn._labelEl, t("dash.conn.reconnect"));
-    setTextIfChanged(refs.framesLabel, t("dash.conn.framesSent"));
-
-    setTextIfChanged(refs.afkTitle, t("dash.afk.title"));
-    setTextIfChanged(refs.idleLabel, t("dash.afk.idle"));
-    setTextIfChanged(refs.autoAfkLabel, t("dash.afk.autoAfk"));
-    setTextIfChanged(refs.afkFooterLabel, t("dash.afk.footer"));
-    setTextIfChanged(refs.afkConfigBtn, t("dash.afk.configure"));
-
-    setTextIfChanged(refs.sumTitle, t("dash.sum.title"));
-    setTextIfChanged(refs.btnOpenLights._labelEl, t("dash.sum.openLights"));
-    setTextIfChanged(refs.btnAllRainbowLabel, t("dash.sum.allRainbow"));
-    setTextIfChanged(refs.previewLabel, t("dash.sum.previewLabel"));
-    setTextIfChanged(refs.statKeyStaticLabel, t("dash.sum.statKeyStatic"));
-    setTextIfChanged(refs.statKeyRainbowLabel, t("dash.sum.statKeyRainbow"));
-    setTextIfChanged(refs.statBarStaticLabel, t("dash.sum.statBarStatic"));
-    setTextIfChanged(refs.statBarRainbowLabel, t("dash.sum.statBarRainbow"));
-    setTextIfChanged(refs.swatchTitle, t("dash.sum.paletteTitle"));
-
-    setTextIfChanged(refs.cfgTitle, t("dash.cfg.title"));
-    setTextIfChanged(refs.cfgBusyLabel, t("dash.cfg.busy"));
-    setTextIfChanged(refs.btnSaveDefault._labelEl, t("dash.cfg.save"));
-    setTextIfChanged(refs.btnSaveAs._labelEl, t("dash.cfg.saveAs"));
-    setTextIfChanged(refs.btnLoadDefault._labelEl, t("dash.cfg.load"));
-    setTextIfChanged(refs.btnLoadDialog._labelEl, t("dash.cfg.loadDialog"));
-    setTextIfChanged(refs.pathLabel, t("dash.cfg.activePath"));
-    setTextIfChanged(refs.lastFileLabel, t("dash.cfg.lastFile"));
-    setTextIfChanged(refs.lastTimeLabel, t("dash.cfg.time"));
-
-    const keyCount = refs.miniKeys.length;
-    const zoneCount = refs.miniZones.length;
-    if (keyCount > 0 || zoneCount > 0) {
-      setTextIfChanged(
-        refs.previewMeta,
-        t("dash.sum.previewMeta", { keys: keyCount, zones: zoneCount })
-      );
+  function applyMiniColor(node, packed, isBar) {
+    var rgb = unpackRgb(packed);
+    var r = rgb[0], g = rgb[1], b = rgb[2];
+    var peak = Math.max(r, g, b);
+    if (peak <= 8) {
+      node.style.removeProperty("--led-rgb");
+      node.classList.remove("is-lit");
+      if (isBar) node.style.backgroundColor = "";
+    } else {
+      node.style.setProperty("--led-rgb", r + ", " + g + ", " + b);
+      node.classList.add("is-lit");
+      if (isBar) node.style.backgroundColor = "rgb(" + r + "," + g + "," + b + ")";
     }
+  }
 
-    refs.swatchSignature = "";
-    if (lastState) {
-      window.G316X.renderDashboard(lastState, lastLayout);
-    }
+  function makeTelemItem(labelKey, initialVal) {
+    var wrap = el("div", "telem-item");
+    var lbl = el("span", "telem-label", t(labelKey));
+    var val = el("span", "telem-value tabular-nums", initialVal);
+    wrap.appendChild(lbl);
+    wrap.appendChild(val);
+    return { root: wrap, label: lbl, value: val };
   }
 
   function buildSkeleton(container) {
     container.textContent = "";
+    var wrapper = el("div", "dash-layout");
 
-    const wrapper = el("div", "dash-layout");
+    // 1. Compact single-row telemetry strip
+    var strip = el("section", "card telem-strip");
+    var tStatus = makeTelemItem("dash.telemetry.status", "—");
+    var tStatusWrap = el("span", "telem-inline");
+    var statusDot = el("span", "status-dot status-dot-warn");
+    var statusText = el("span", "telem-value", t("status.waiting"));
+    tStatusWrap.appendChild(statusDot);
+    tStatusWrap.appendChild(statusText);
+    tStatus.value.replaceWith(tStatusWrap);
+    tStatus.value = statusText;
 
-    // =========================================================================
-    // 1. TOP ROW – 2 STATUS CARDS (.grid-2)
-    // =========================================================================
-    const topGrid = el("div", "grid-2");
+    var tBackend = makeTelemItem("dash.telemetry.backend", "SDK");
+    var backendBadge = el("span", "hw-badge", "SDK");
+    tBackend.value.replaceWith(backendBadge);
+    tBackend.value = backendBadge;
 
-    // Card: HID++ Connection
-    const connCard = el("div", "card");
-    const connHeader = el("div", "card-header");
-    const connTitleWrap = el("div", "dash-title-wrap");
-    const statusDot = el("span", "status-dot");
-    const connTitle = el("h3", "card-title", t("dash.conn.title"));
-    connTitleWrap.appendChild(statusDot);
-    connTitleWrap.appendChild(connTitle);
+    var tFps = makeTelemItem("dash.telemetry.fps", "—");
+    var tFrames = makeTelemItem("dash.telemetry.frames", "0");
+    var tIdle = makeTelemItem("dash.telemetry.idle", "0 s");
 
-    const reconnectBtn = makeIconButton(
-      "btn btn-secondary btn-sm",
-      t("dash.conn.reconnect"),
-      ICON_REFRESH,
-      function () {
-        sendIpc({ type: "requestReconnect" });
-      }
-    );
+    var stripActions = el("div", "telem-actions");
+    var btnReconnect = el("button", "btn btn-secondary btn-sm");
+    btnReconnect.type = "button";
+    btnReconnect.appendChild(makeIcon(ICON_REFRESH, 14));
+    var btnReconnectLabel = el("span", "", t("dash.telemetry.reconnect"));
+    btnReconnect.appendChild(btnReconnectLabel);
+    btnReconnect.addEventListener("click", function () { sendIpc({ type: "requestReconnect" }); });
 
-    connHeader.appendChild(connTitleWrap);
-    connHeader.appendChild(reconnectBtn);
+    var btnAfkCfg = el("button", "btn btn-ghost btn-sm", t("dash.telemetry.configure"));
+    btnAfkCfg.type = "button";
+    btnAfkCfg.addEventListener("click", function () { switchTab("settings"); });
 
-    const statusMessage = el("div", "dash-status-msg", t("dash.conn.waiting"));
+    stripActions.appendChild(btnReconnect);
+    stripActions.appendChild(btnAfkCfg);
 
-    const framesRow = el("div", "dash-meta-row");
-    const framesItem = el("div", "dash-meta-item");
-    const framesLabel = el("span", "dash-meta-label", t("dash.conn.framesSent"));
-    framesItem.appendChild(framesLabel);
-    const framesValue = el("span", "mono tabular-nums dash-meta-value", "0");
-    framesItem.appendChild(framesValue);
-    framesRow.appendChild(framesItem);
+    strip.appendChild(tStatus.root);
+    strip.appendChild(el("span", "telem-sep"));
+    strip.appendChild(tBackend.root);
+    strip.appendChild(el("span", "telem-sep"));
+    strip.appendChild(tFps.root);
+    strip.appendChild(el("span", "telem-sep"));
+    strip.appendChild(tFrames.root);
+    strip.appendChild(el("span", "telem-sep"));
+    strip.appendChild(tIdle.root);
+    strip.appendChild(stripActions);
 
-    const alertsStack = el("div", "dash-alerts-stack");
-    alertsStack.style.display = "none";
-    const errorAlert = makeAlert("alert-err", ICON_WARN);
-    const warningAlert = makeAlert("alert-warn", ICON_WARN);
-    alertsStack.appendChild(errorAlert.root);
-    alertsStack.appendChild(warningAlert.root);
+    var alertsRow = el("div", "dash-alerts-stack");
+    alertsRow.style.display = "none";
+    var errAlert = el("div", "alert alert-err");
+    errAlert.style.display = "none";
+    errAlert.appendChild(makeIcon(ICON_WARN, 14));
+    var errAlertText = el("span", "alert-text", "");
+    errAlert.appendChild(errAlertText);
 
-    connCard.appendChild(connHeader);
-    connCard.appendChild(statusMessage);
-    connCard.appendChild(framesRow);
-    connCard.appendChild(alertsStack);
+    var warnAlert = el("div", "alert alert-warn");
+    warnAlert.style.display = "none";
+    warnAlert.appendChild(makeIcon(ICON_WARN, 14));
+    var warnAlertText = el("span", "alert-text", "");
+    warnAlert.appendChild(warnAlertText);
+    alertsRow.appendChild(errAlert);
+    alertsRow.appendChild(warnAlert);
 
-    // Card: Activity & AFK Status
-    const afkCard = el("div", "card");
-    const afkHeader = el("div", "card-header");
-    const afkTitleGroup = el("div", "card-title-group");
-    const afkIco = icon(ICON_CLOCK, 15, 1.7);
-    afkIco.classList.add("card-icon");
-    afkTitleGroup.appendChild(afkIco);
-    const afkTitle = el("h3", "card-title", t("dash.afk.title"));
-    afkTitleGroup.appendChild(afkTitle);
-    const afkBadge = el("span", "badge badge-active", t("header.afkActive"));
-    afkHeader.appendChild(afkTitleGroup);
-    afkHeader.appendChild(afkBadge);
+    // 2. Live Output Preview (Top-aligned 30-zone bar + 97-key matrix)
+    var previewCard = el("section", "card dash-preview-card");
+    var prevHead = el("div", "card-header");
+    var prevTitleWrap = el("div", "card-title-group");
+    var prevTitle = el("h2", "card-title", t("dash.preview.title"));
+    var prevMeta = el("span", "meta-tag tabular-nums", t("dash.preview.meta", { keys: 97, zones: 30 }));
+    prevTitleWrap.appendChild(prevTitle);
+    prevTitleWrap.appendChild(prevMeta);
 
-    const afkGrid = el("div", "dash-afk-grid");
-    const idleBox = makeStatBox(t("dash.afk.idle"), false);
-    idleBox.value.textContent = "0 s";
-    const autoAfkBox = makeStatBox(t("dash.afk.autoAfk"), true);
-    autoAfkBox.value.textContent = t("dash.afk.disabled");
-    afkGrid.appendChild(idleBox.root);
-    afkGrid.appendChild(autoAfkBox.root);
+    var prevActions = el("div", "dash-header-actions");
+    var barBadge = el("span", "hw-warn-badge", t("lights.bar.hidRequired"));
+    barBadge.style.display = "none";
+    var btnAllWave = el("button", "btn btn-secondary btn-sm", t("dash.preview.allRainbow"));
+    btnAllWave.type = "button";
+    btnAllWave.addEventListener("click", function () { sendIpc({ type: "setAllRainbow" }); });
+    var btnOpenLights = el("button", "btn btn-primary btn-sm", t("dash.preview.openLights"));
+    btnOpenLights.type = "button";
+    btnOpenLights.addEventListener("click", function () { switchTab("lights"); });
 
-    const afkFooter = el("div", "dash-afk-footer");
-    const afkFooterLabel = el("span", "", t("dash.afk.footer"));
-    afkFooter.appendChild(afkFooterLabel);
-    const afkConfigBtn = el("button", "btn btn-ghost btn-sm", t("dash.afk.configure"));
-    afkConfigBtn.type = "button";
-    afkConfigBtn.addEventListener("click", function () {
-      switchTab("settings");
-    });
-    afkFooter.appendChild(afkConfigBtn);
+    prevActions.appendChild(barBadge);
+    prevActions.appendChild(btnAllWave);
+    prevActions.appendChild(btnOpenLights);
+    prevHead.appendChild(prevTitleWrap);
+    prevHead.appendChild(prevActions);
 
-    afkCard.appendChild(afkHeader);
-    afkCard.appendChild(afkGrid);
-    afkCard.appendChild(afkFooter);
-
-    topGrid.appendChild(connCard);
-    topGrid.appendChild(afkCard);
-
-    // =========================================================================
-    // 2. KEYS & COLORS SUMMARY (.card)
-    // =========================================================================
-    const sumCard = el("div", "card");
-    const sumHeader = el("div", "card-header");
-    const sumTitleGroup = el("div", "card-title-group");
-    const sumIco = icon(ICON_KEYBOARD, 15, 1.7);
-    sumIco.classList.add("card-icon");
-    sumTitleGroup.appendChild(sumIco);
-    const sumTitle = el("h3", "card-title", t("dash.sum.title"));
-    sumTitleGroup.appendChild(sumTitle);
-
-    const sumActions = el("div", "dash-sum-actions");
-    const btnOpenLights = makeIconButton(
-      "btn btn-secondary btn-sm",
-      t("dash.sum.openLights"),
-      ICON_KEYBOARD,
-      function () {
-        switchTab("lights");
-      }
-    );
-
-    const btnAllRainbow = el("button", "btn btn-rainbow btn-sm");
-    btnAllRainbow.type = "button";
-    btnAllRainbow.appendChild(el("span", "spectral-dot"));
-    const btnAllRainbowLabel = el("span", "", t("dash.sum.allRainbow"));
-    btnAllRainbow.appendChild(btnAllRainbowLabel);
-    btnAllRainbow.addEventListener("click", function () {
-      sendIpc({ type: "setAllRainbow" });
-    });
-
-    sumActions.appendChild(btnOpenLights);
-    sumActions.appendChild(btnAllRainbow);
-
-    sumHeader.appendChild(sumTitleGroup);
-    sumHeader.appendChild(sumActions);
-
-    const summaryGrid = el("div", "dash-summary-grid");
-
-    // Left column: live mini-keyboard + light bar preview
-    const previewWrap = el("div", "dash-preview-wrap");
-    const previewHead = el("div", "preview-header");
-    const previewLabel = el("span", "preview-label", t("dash.sum.previewLabel"));
-    previewHead.appendChild(previewLabel);
-    const previewMeta = el(
-      "span",
-      "preview-meta tabular-nums",
-      t("dash.sum.previewMeta", { keys: 97, zones: 30 })
-    );
-    previewHead.appendChild(previewMeta);
-
-    const miniKb = el("div", "mini-kb");
-    const miniKbInner = el("div", "mini-kb-inner");
+    var deck = el("div", "mini-deck");
+    var miniBar = el("div", "mini-bar");
+    var miniKbInner = el("div", "mini-kb-inner");
     miniKbInner.style.aspectRatio = DEFAULT_KB_ASPECT;
-    miniKb.appendChild(miniKbInner);
+    deck.appendChild(miniBar);
+    deck.appendChild(miniKbInner);
 
-    const miniBar = el("div", "mini-bar");
-    previewWrap.appendChild(previewHead);
-    previewWrap.appendChild(miniKb);
-    previewWrap.appendChild(miniBar);
+    previewCard.appendChild(prevHead);
+    previewCard.appendChild(deck);
 
-    // Right column: 2x2 counters + ratio bar + distinct swatches
-    const summarySide = el("div", "dash-summary-side");
+    // 3. Lower 2-column row: Mode Breakdown + Profile Manager
+    var lowerGrid = el("div", "dash-lower-grid");
 
-    const statsGrid = el("div", "dash-stats-grid");
-    const statKeyStatic = makeStatBox(t("dash.sum.statKeyStatic"), false);
-    const statKeyRainbow = makeStatBox(t("dash.sum.statKeyRainbow"), false);
-    const statBarStatic = makeStatBox(t("dash.sum.statBarStatic"), false);
-    const statBarRainbow = makeStatBox(t("dash.sum.statBarRainbow"), false);
+    var modesCard = el("section", "card");
+    var modesHead = el("div", "card-header");
+    var modesTitle = el("h2", "card-title", t("dash.modes.title"));
+    modesHead.appendChild(modesTitle);
+    var modesBody = el("div", "modes-breakdown");
+    var modesKeysRow = el("div", "modes-group");
+    var modesKeysLabel = el("div", "modes-group-label", t("dash.modes.keys", { count: 97 }));
+    var modesKeysList = el("div", "modes-chip-list");
+    modesKeysRow.appendChild(modesKeysLabel);
+    modesKeysRow.appendChild(modesKeysList);
 
-    statsGrid.appendChild(statKeyStatic.root);
-    statsGrid.appendChild(statKeyRainbow.root);
-    statsGrid.appendChild(statBarStatic.root);
-    statsGrid.appendChild(statBarRainbow.root);
+    var modesBarRow = el("div", "modes-group");
+    var modesBarLabel = el("div", "modes-group-label", t("dash.modes.bar", { count: 30 }));
+    var modesBarList = el("div", "modes-chip-list");
+    modesBarRow.appendChild(modesBarLabel);
+    modesBarRow.appendChild(modesBarList);
 
-    // Combined Static vs Rainbow proportional ratio bar
-    const ratioWrap = el("div", "ratio-wrap");
-    const ratioLabels = el("div", "ratio-labels");
-    const ratioStaticLabel = el("span", "", t("dash.sum.ratioStatic", { count: 0, pct: 0 }));
-    const ratioRainbowLabel = el("span", "", t("dash.sum.ratioRainbow", { count: 0, pct: 0 }));
-    ratioLabels.appendChild(ratioStaticLabel);
-    ratioLabels.appendChild(ratioRainbowLabel);
+    modesBody.appendChild(modesKeysRow);
+    modesBody.appendChild(modesBarRow);
+    modesCard.appendChild(modesHead);
+    modesCard.appendChild(modesBody);
 
-    const ratioBar = el("div", "ratio-bar");
-    const ratioStaticSeg = el("div", "ratio-seg ratio-static");
-    ratioStaticSeg.style.width = "0%";
-    const ratioRainbowSeg = el("div", "ratio-seg ratio-rainbow");
-    ratioRainbowSeg.style.width = "0%";
-    ratioBar.appendChild(ratioStaticSeg);
-    ratioBar.appendChild(ratioRainbowSeg);
+    var cfgCard = el("section", "card");
+    var cfgHead = el("div", "card-header");
+    var cfgTitle = el("h2", "card-title", t("dash.cfg.title"));
+    var cfgBusy = el("span", "meta-tag", t("dash.cfg.busy"));
+    cfgBusy.style.display = "none";
+    cfgHead.appendChild(cfgTitle);
+    cfgHead.appendChild(cfgBusy);
 
-    ratioWrap.appendChild(ratioLabels);
-    ratioWrap.appendChild(ratioBar);
+    var cfgBtns = el("div", "dash-btn-row");
+    var btnSave = el("button", "btn btn-primary btn-sm");
+    btnSave.type = "button";
+    btnSave.appendChild(makeIcon(ICON_SAVE, 14));
+    var btnSaveLabel = el("span", "", t("dash.cfg.save"));
+    btnSave.appendChild(btnSaveLabel);
+    btnSave.addEventListener("click", function () { sendIpc({ type: "saveJsonDefault" }); });
 
-    // Distinct configured color palette breakdown
-    const swatchSection = el("div", "swatch-section");
-    const swatchTitle = el("div", "swatch-title", t("dash.sum.paletteTitle"));
-    const swatchList = el("div", "swatch-list");
-    swatchSection.appendChild(swatchTitle);
-    swatchSection.appendChild(swatchList);
+    var btnSaveAs = el("button", "btn btn-secondary btn-sm", t("dash.cfg.saveAs"));
+    btnSaveAs.type = "button";
+    btnSaveAs.addEventListener("click", function () { sendIpc({ type: "saveJsonAs" }); });
 
-    summarySide.appendChild(statsGrid);
-    summarySide.appendChild(ratioWrap);
-    summarySide.appendChild(swatchSection);
+    var btnLoad = el("button", "btn btn-secondary btn-sm");
+    btnLoad.type = "button";
+    btnLoad.appendChild(makeIcon(ICON_UPLOAD, 14));
+    var btnLoadLabel = el("span", "", t("dash.cfg.load"));
+    btnLoad.appendChild(btnLoadLabel);
+    btnLoad.addEventListener("click", function () { sendIpc({ type: "loadJsonDefault" }); });
 
-    summaryGrid.appendChild(previewWrap);
-    summaryGrid.appendChild(summarySide);
+    var btnLoadDlg = el("button", "btn btn-secondary btn-sm");
+    btnLoadDlg.type = "button";
+    btnLoadDlg.appendChild(makeIcon(ICON_FOLDER, 14));
+    var btnLoadDlgLabel = el("span", "", t("dash.cfg.loadDialog"));
+    btnLoadDlg.appendChild(btnLoadDlgLabel);
+    btnLoadDlg.addEventListener("click", function () { sendIpc({ type: "loadJsonDialog" }); });
 
-    sumCard.appendChild(sumHeader);
-    sumCard.appendChild(summaryGrid);
+    cfgBtns.appendChild(btnSave);
+    cfgBtns.appendChild(btnSaveAs);
+    cfgBtns.appendChild(btnLoad);
+    cfgBtns.appendChild(btnLoadDlg);
 
-    // =========================================================================
-    // 3. CONFIGURATION WIDGET (.card)
-    // =========================================================================
-    const cfgCard = el("div", "card cfg-card");
-    const cfgHeader = el("div", "card-header");
-    const cfgTitleGroup = el("div", "card-title-group");
-    const cfgIco = icon(ICON_FILE, 15, 1.7);
-    cfgIco.classList.add("card-icon");
-    cfgTitleGroup.appendChild(cfgIco);
-    const cfgTitle = el("h3", "card-title", t("dash.cfg.title"));
-    cfgTitleGroup.appendChild(cfgTitle);
+    var cfgFeedback = el("div", "alert alert-ok");
+    cfgFeedback.style.display = "none";
+    var cfgFeedbackText = el("span", "alert-text", "");
+    cfgFeedback.appendChild(cfgFeedbackText);
 
-    const cfgBusyBadge = el("span", "cfg-busy-badge");
-    cfgBusyBadge.style.display = "none";
-    cfgBusyBadge.appendChild(el("span", "cfg-spinner"));
-    const cfgBusyLabel = el("span", "", t("dash.cfg.busy"));
-    cfgBusyBadge.appendChild(cfgBusyLabel);
-
-    cfgHeader.appendChild(cfgTitleGroup);
-    cfgHeader.appendChild(cfgBusyBadge);
-
-    const cfgActions = el("div", "dash-btn-row");
-
-    const btnSaveDefault = makeIconButton(
-      "btn btn-primary btn-sm",
-      t("dash.cfg.save"),
-      ICON_SAVE,
-      function () {
-        sendIpc({ type: "saveJsonDefault" });
-      }
-    );
-
-    const btnSaveAs = makeIconButton(
-      "btn btn-secondary btn-sm",
-      t("dash.cfg.saveAs"),
-      ICON_SAVE,
-      function () {
-        sendIpc({ type: "saveJsonAs" });
-      }
-    );
-
-    const btnSep = el("span", "btn-group-sep");
-    btnSep.setAttribute("aria-hidden", "true");
-
-    const btnLoadDefault = makeIconButton(
-      "btn btn-secondary btn-sm",
-      t("dash.cfg.load"),
-      ICON_UPLOAD,
-      function () {
-        sendIpc({ type: "loadJsonDefault" });
-      }
-    );
-
-    const btnLoadDialog = makeIconButton(
-      "btn btn-secondary btn-sm",
-      t("dash.cfg.loadDialog"),
-      ICON_FOLDER,
-      function () {
-        sendIpc({ type: "loadJsonDialog" });
-      }
-    );
-
-    cfgActions.appendChild(btnSaveDefault);
-    cfgActions.appendChild(btnSaveAs);
-    cfgActions.appendChild(btnSep);
-    cfgActions.appendChild(btnLoadDefault);
-    cfgActions.appendChild(btnLoadDialog);
-
-    const cfgFeedback = makeAlert("alert-ok", ICON_WARN);
-
-    const pathWell = el("div", "path-well");
-    const pathLabel = el("span", "path-well-label", t("dash.cfg.activePath"));
-    const pathValue = el("span", "mono path-well-value", "--");
+    var pathWell = el("div", "path-well");
+    pathWell.style.display = "none";
+    var pathLabel = el("span", "path-well-label", t("dash.cfg.activePath"));
+    var pathValue = el("span", "mono path-well-value", "");
     pathWell.appendChild(pathLabel);
     pathWell.appendChild(pathValue);
 
-    const cfgMeta = el("div", "dash-meta-row");
-    const lastFileWrap = el("div", "dash-meta-item");
-    const lastFileLabel = el("span", "dash-meta-label", t("dash.cfg.lastFile"));
-    lastFileWrap.appendChild(lastFileLabel);
-    const lastFileValue = el("span", "mono", t("dash.cfg.noneSession"));
-    lastFileWrap.appendChild(lastFileValue);
+    var lastSavedRow = el("div", "dash-meta-line");
+    lastSavedRow.style.display = "none";
+    var lastSavedLabel = el("span", "telem-label", t("dash.cfg.lastSaved"));
+    var lastSavedVal = el("span", "mono tabular-nums", "");
+    lastSavedRow.appendChild(lastSavedLabel);
+    lastSavedRow.appendChild(lastSavedVal);
 
-    const lastTimeWrap = el("div", "dash-meta-item");
-    const lastTimeLabel = el("span", "dash-meta-label", t("dash.cfg.time"));
-    lastTimeWrap.appendChild(lastTimeLabel);
-    const lastTimeValue = el("span", "mono tabular-nums", "--");
-    lastTimeWrap.appendChild(lastTimeValue);
-
-    cfgMeta.appendChild(lastFileWrap);
-    cfgMeta.appendChild(lastTimeWrap);
-
-    cfgCard.appendChild(cfgHeader);
-    cfgCard.appendChild(cfgActions);
-    cfgCard.appendChild(cfgFeedback.root);
+    cfgCard.appendChild(cfgHead);
+    cfgCard.appendChild(cfgBtns);
+    cfgCard.appendChild(cfgFeedback);
     cfgCard.appendChild(pathWell);
-    cfgCard.appendChild(cfgMeta);
+    cfgCard.appendChild(lastSavedRow);
 
-    wrapper.appendChild(topGrid);
-    wrapper.appendChild(sumCard);
-    wrapper.appendChild(cfgCard);
+    lowerGrid.appendChild(modesCard);
+    lowerGrid.appendChild(cfgCard);
 
+    wrapper.appendChild(strip);
+    wrapper.appendChild(alertsRow);
+    wrapper.appendChild(previewCard);
+    wrapper.appendChild(lowerGrid);
     container.appendChild(wrapper);
 
     refs = {
-      connTitle: connTitle,
-      reconnectBtn: reconnectBtn,
-      framesLabel: framesLabel,
-      afkTitle: afkTitle,
-      idleLabel: idleBox.label,
-      autoAfkLabel: autoAfkBox.label,
-      afkFooterLabel: afkFooterLabel,
-      afkConfigBtn: afkConfigBtn,
-      sumTitle: sumTitle,
-      btnOpenLights: btnOpenLights,
-      btnAllRainbowLabel: btnAllRainbowLabel,
-      previewLabel: previewLabel,
-      statKeyStaticLabel: statKeyStatic.label,
-      statKeyRainbowLabel: statKeyRainbow.label,
-      statBarStaticLabel: statBarStatic.label,
-      statBarRainbowLabel: statBarRainbow.label,
-      swatchTitle: swatchTitle,
-      cfgTitle: cfgTitle,
-      cfgBusyLabel: cfgBusyLabel,
-      btnSaveDefault: btnSaveDefault,
-      btnSaveAs: btnSaveAs,
-      btnLoadDefault: btnLoadDefault,
-      btnLoadDialog: btnLoadDialog,
-      pathLabel: pathLabel,
-      lastFileLabel: lastFileLabel,
-      lastTimeLabel: lastTimeLabel,
+      container: container,
+      tStatus: tStatus,
       statusDot: statusDot,
-      statusMessage: statusMessage,
-      framesValue: framesValue,
-      alertsStack: alertsStack,
-      errorAlert: errorAlert,
-      warningAlert: warningAlert,
-      afkBadge: afkBadge,
-      idleValue: idleBox.value,
-      autoAfkValue: autoAfkBox.value,
-      cfgCard: cfgCard,
-      cfgBusyBadge: cfgBusyBadge,
-      cfgButtons: [btnSaveDefault, btnSaveAs, btnLoadDefault, btnLoadDialog],
-      cfgFeedback: cfgFeedback,
-      pathValue: pathValue,
-      lastFileValue: lastFileValue,
-      lastTimeValue: lastTimeValue,
-      previewMeta: previewMeta,
-      miniKbInner: miniKbInner,
-      miniBar: miniBar,
-      miniKeys: [],
-      miniZones: [],
-      layoutSignature: "",
-      statKeyStatic: statKeyStatic.value,
-      statKeyRainbow: statKeyRainbow.value,
-      statBarStatic: statBarStatic.value,
-      statBarRainbow: statBarRainbow.value,
-      ratioStaticLabel: ratioStaticLabel,
-      ratioRainbowLabel: ratioRainbowLabel,
-      ratioStaticSeg: ratioStaticSeg,
-      ratioRainbowSeg: ratioRainbowSeg,
-      swatchList: swatchList,
-      swatchSignature: "",
+      statusText: statusText,
+      tBackend: tBackend,
+      backendBadge: backendBadge,
+      tFps: tFps,
+      tFrames: tFrames,
+      tIdle: tIdle,
+      btnReconnectLabel: btnReconnectLabel,
+      btnAfkCfg: btnAfkCfg,
+      alertsRow: alertsRow,
+      errAlert: errAlert, errAlertText: errAlertText,
+      warnAlert: warnAlert, warnAlertText: warnAlertText,
+      prevTitle: prevTitle, prevMeta: prevMeta,
+      barBadge: barBadge,
+      btnAllWave: btnAllWave, btnOpenLights: btnOpenLights,
+      miniBar: miniBar, miniKbInner: miniKbInner,
+      miniKeys: [], miniZones: [],
+      layoutSig: "",
+      modesTitle: modesTitle,
+      modesKeysLabel: modesKeysLabel, modesKeysList: modesKeysList,
+      modesBarLabel: modesBarLabel, modesBarList: modesBarList,
+      modesSig: "",
+      cfgTitle: cfgTitle, cfgBusy: cfgBusy,
+      cfgButtons: [btnSave, btnSaveAs, btnLoad, btnLoadDlg],
+      btnSaveLabel: btnSaveLabel, btnSaveAs: btnSaveAs,
+      btnLoadLabel: btnLoadLabel, btnLoadDlgLabel: btnLoadDlgLabel,
+      cfgFeedback: cfgFeedback, cfgFeedbackText: cfgFeedbackText,
+      pathWell: pathWell, pathLabel: pathLabel, pathValue: pathValue,
+      lastSavedRow: lastSavedRow, lastSavedLabel: lastSavedLabel, lastSavedVal: lastSavedVal,
     };
 
-    if (!i18nBound && window.G316X_I18N && typeof window.G316X_I18N.onChange === "function") {
+    if (!i18nBound && window.G316X_I18N && window.G316X_I18N.onChange) {
       i18nBound = true;
       window.G316X_I18N.onChange(applyDashboardTranslations);
     }
   }
 
+  function applyDashboardTranslations() {
+    if (!refs) return;
+    setTextIfChanged(refs.tStatus.label, t("dash.telemetry.status"));
+    setTextIfChanged(refs.tBackend.label, t("dash.telemetry.backend"));
+    setTextIfChanged(refs.tFps.label, t("dash.telemetry.fps"));
+    setTextIfChanged(refs.tFrames.label, t("dash.telemetry.frames"));
+    setTextIfChanged(refs.tIdle.label, t("dash.telemetry.idle"));
+    setTextIfChanged(refs.btnReconnectLabel, t("dash.telemetry.reconnect"));
+    setTextIfChanged(refs.btnAfkCfg, t("dash.telemetry.configure"));
+    setTextIfChanged(refs.prevTitle, t("dash.preview.title"));
+    setTextIfChanged(refs.barBadge, t("lights.bar.hidRequired"));
+    setTextIfChanged(refs.btnAllWave, t("dash.preview.allRainbow"));
+    setTextIfChanged(refs.btnOpenLights, t("dash.preview.openLights"));
+    setTextIfChanged(refs.modesTitle, t("dash.modes.title"));
+    setTextIfChanged(refs.cfgTitle, t("dash.cfg.title"));
+    setTextIfChanged(refs.cfgBusy, t("dash.cfg.busy"));
+    setTextIfChanged(refs.btnSaveLabel, t("dash.cfg.save"));
+    setTextIfChanged(refs.btnSaveAs, t("dash.cfg.saveAs"));
+    setTextIfChanged(refs.btnLoadLabel, t("dash.cfg.load"));
+    setTextIfChanged(refs.btnLoadDlgLabel, t("dash.cfg.loadDialog"));
+    setTextIfChanged(refs.pathLabel, t("dash.cfg.activePath"));
+    setTextIfChanged(refs.lastSavedLabel, t("dash.cfg.lastSaved"));
+    refs.modesSig = "";
+    if (lastState) G.renderDashboard(lastState, lastLayout);
+  }
+
   function ensureMiniLayout(layout) {
     if (!refs || !layout) return;
-    const keys = Array.isArray(layout.keys) ? layout.keys : [];
-    const lightBar = Array.isArray(layout.lightBar) ? layout.lightBar : [];
-    const gridW = Number(layout.gridWidth) > 0 ? Number(layout.gridWidth) : 21.25;
-    const gridH = Number(layout.gridHeight) > 0 ? Number(layout.gridHeight) : 6.25;
-    const sig = gridW + "x" + gridH + ":" + keys.length + ":" + lightBar.length;
-
-    if (refs.layoutSignature === sig) return;
-    refs.layoutSignature = sig;
+    var keys = Array.isArray(layout.keys) ? layout.keys : [];
+    var zones = Array.isArray(layout.lightBar) ? layout.lightBar : [];
+    var gridW = Number(layout.gridWidth) > 0 ? Number(layout.gridWidth) : 21.25;
+    var gridH = Number(layout.gridHeight) > 0 ? Number(layout.gridHeight) : 6.25;
+    var sig = gridW + "x" + gridH + ":" + keys.length + ":" + zones.length;
+    if (refs.layoutSig === sig) return;
+    refs.layoutSig = sig;
+    resetDirtyBuffers();
 
     refs.miniKbInner.style.aspectRatio = gridW + " / " + gridH;
-    setTextIfChanged(
-      refs.previewMeta,
-      t("dash.sum.previewMeta", { keys: keys.length, zones: lightBar.length })
-    );
+    setTextIfChanged(refs.prevMeta, t("dash.preview.meta", { keys: keys.length, zones: zones.length }));
 
-    // Build mini keys inside .mini-kb-inner
-    refs.miniKbInner.textContent = "";
-    refs.miniKeys = [];
-
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i];
-      const rect = Array.isArray(k.uiRect) ? k.uiRect : [0, 0, 1, 1];
-      const keyEl = el("div", "mini-key");
-      keyEl.style.left = ((rect[0] / gridW) * 100).toFixed(3) + "%";
-      keyEl.style.top = ((rect[1] / gridH) * 100).toFixed(3) + "%";
-      keyEl.style.width = ((rect[2] / gridW) * 100).toFixed(3) + "%";
-      keyEl.style.height = ((rect[3] / gridH) * 100).toFixed(3) + "%";
-      keyEl.title = k.name || k.shortLabel || k.id || t("dash.tooltip.keyFallback", { index: i });
-
-      const cap = el("div", "mini-key-cap");
-      keyEl.appendChild(cap);
-      refs.miniKbInner.appendChild(keyEl);
-
-      const idx = typeof k.index === "number" ? k.index : i;
-      refs.miniKeys.push({ index: idx, root: keyEl, cap: cap });
-    }
-
-    // Build mini light bar zones strictly sorted by zoneIndex (0..29)
+    // Top-aligned 30-zone bar
     refs.miniBar.textContent = "";
     refs.miniZones = [];
-
-    const orderedZones = lightBar.slice().sort(function (a, b) {
-      const ai = typeof a.zoneIndex === "number" ? a.zoneIndex : 0;
-      const bi = typeof b.zoneIndex === "number" ? b.zoneIndex : 0;
-      return ai - bi;
+    var sorted = zones.slice().sort(function (a, b) {
+      return (a.zoneIndex || 0) - (b.zoneIndex || 0);
     });
+    for (var j = 0; j < sorted.length; j++) {
+      var z = sorted[j];
+      var zEl = el("div", "mini-zone");
+      refs.miniBar.appendChild(zEl);
+      refs.miniZones[typeof z.zoneIndex === "number" ? z.zoneIndex : j] = zEl;
+    }
 
-    for (let j = 0; j < orderedZones.length; j++) {
-      const z = orderedZones[j];
-      const zoneEl = el("div", "mini-zone");
-      zoneEl.title = z.name || z.id || t("dash.tooltip.zoneFallback", { index: j });
-      refs.miniBar.appendChild(zoneEl);
-
-      const zIdx = typeof z.zoneIndex === "number" ? z.zoneIndex : j;
-      refs.miniZones.push({ index: zIdx, root: zoneEl });
+    // 97-key matrix
+    refs.miniKbInner.textContent = "";
+    refs.miniKeys = [];
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      var r = Array.isArray(k.uiRect) ? k.uiRect : [0, 0, 1, 1];
+      var kEl = el("div", "mini-key");
+      kEl.style.left = ((r[0] / gridW) * 100).toFixed(3) + "%";
+      kEl.style.top = ((r[1] / gridH) * 100).toFixed(3) + "%";
+      kEl.style.width = ((r[2] / gridW) * 100).toFixed(3) + "%";
+      kEl.style.height = ((r[3] / gridH) * 100).toFixed(3) + "%";
+      refs.miniKbInner.appendChild(kEl);
+      refs.miniKeys[typeof k.index === "number" ? k.index : i] = kEl;
     }
   }
 
-  function updateSwatches(keyModes, barModes, rainbowTotal) {
-    const countsByHex = new Map();
+  function tallyByMode(modes) {
+    var map = {};
+    if (!Array.isArray(modes)) return map;
+    for (var i = 0; i < modes.length; i++) {
+      var m = modes[i];
+      var k = m && m.type ? m.type : "static";
+      map[k] = (map[k] || 0) + 1;
+    }
+    return map;
+  }
 
-    const tally = function (modes) {
-      if (!Array.isArray(modes)) return;
-      for (let i = 0; i < modes.length; i++) {
-        const m = modes[i];
-        if (m && m.type === "static") {
-          const hex = rgbToHex(m.r, m.g, m.b).toUpperCase();
-          countsByHex.set(hex, (countsByHex.get(hex) || 0) + 1);
+  function renderModeChips(host, byModeMap) {
+    host.textContent = "";
+    var any = false;
+    MODE_ORDER.forEach(function (modeName) {
+      var cnt = Number(byModeMap && byModeMap[modeName]) || 0;
+      if (cnt <= 0) return;
+      any = true;
+      var chip = el("span", "mode-chip");
+      chip.appendChild(el("span", "mode-chip-name", t("lights.mode." + modeName)));
+      chip.appendChild(el("span", "mode-chip-count tabular-nums", String(cnt)));
+      host.appendChild(chip);
+    });
+    if (!any) {
+      host.appendChild(el("span", "muted-note", t("dash.modes.empty")));
+    }
+  }
+
+  G.applyDashboardFrame = function (frame) {
+    if (!refs || !frame) return;
+    if (frame.keys) {
+      for (var i = 0; i < Math.min(97, frame.keys.length); i++) {
+        var next = frame.keys[i] >>> 0;
+        if (prevKeyColors[i] !== next) {
+          prevKeyColors[i] = next;
+          var kNode = refs.miniKeys[i];
+          if (kNode) applyMiniColor(kNode, next, false);
         }
       }
-    };
-
-    tally(keyModes);
-    tally(barModes);
-
-    const sorted = Array.from(countsByHex.entries()).sort(function (a, b) {
-      if (b[1] !== a[1]) return b[1] - a[1];
-      return a[0].localeCompare(b[0]);
-    });
-
-    let sig = "R:" + rainbowTotal;
-    for (let i = 0; i < sorted.length; i++) {
-      sig += "|" + sorted[i][0] + ":" + sorted[i][1];
     }
-
-    if (refs.swatchSignature === sig) return;
-    refs.swatchSignature = sig;
-
-    const list = refs.swatchList;
-    list.textContent = "";
-
-    const visibleCount = Math.min(MAX_SWATCHES, sorted.length);
-    for (let i = 0; i < visibleCount; i++) {
-      const hex = sorted[i][0];
-      const count = sorted[i][1];
-
-      const chip = el("div", "swatch-chip");
-      const sq = el("span", "swatch-box");
-      sq.style.backgroundColor = hex;
-
-      const hexSpan = el("span", "mono", hex);
-      const countSpan = el("span", "swatch-count", "×" + count);
-
-      chip.appendChild(sq);
-      chip.appendChild(hexSpan);
-      chip.appendChild(countSpan);
-      list.appendChild(chip);
+    if (frame.bar) {
+      for (var j = 0; j < Math.min(30, frame.bar.length); j++) {
+        var nextB = frame.bar[j] >>> 0;
+        if (prevBarColors[j] !== nextB) {
+          prevBarColors[j] = nextB;
+          var zNode = refs.miniZones[j];
+          if (zNode) applyMiniColor(zNode, nextB, true);
+        }
+      }
     }
-
-    const extra = sorted.length - visibleCount;
-    if (extra > 0) {
-      list.appendChild(
-        el("span", "swatch-chip swatch-more", t("dash.sum.more", { count: extra }))
-      );
+    if (typeof frame.fps === "number") {
+      setTextIfChanged(refs.tFps.value, frame.fps > 0 ? Math.round(frame.fps) + " FPS" : "—");
     }
-
-    if (rainbowTotal > 0) {
-      const rb = el("div", "swatch-chip swatch-rainbow");
-      rb.appendChild(el("span", "swatch-box rainbow-bg"));
-      rb.appendChild(el("span", "", t("dash.sum.rainbow")));
-      rb.appendChild(el("span", "swatch-count", "×" + rainbowTotal));
-      list.appendChild(rb);
+    if (typeof frame.framesSent === "number") {
+      setTextIfChanged(refs.tFrames.value, formatInt(frame.framesSent));
     }
+  };
 
-    if (sorted.length === 0 && rainbowTotal === 0) {
-      list.appendChild(el("span", "swatch-empty", t("dash.sum.emptyPalette")));
-    }
-  }
-
-  window.G316X.renderDashboard = function (state, layout) {
-    const container = document.getElementById("tab-dashboard");
+  G.renderDashboard = function (state, layout) {
+    var container = document.getElementById("tab-dashboard");
     if (!container || !state) return;
-
     lastState = state;
     lastLayout = layout || lastLayout;
+    if (!refs || !container.contains(refs.statusDot)) buildSkeleton(container);
+    ensureMiniLayout(lastLayout);
 
-    if (!refs || !container.contains(refs.statusDot)) {
-      buildSkeleton(container);
+    // Telemetry strip
+    var conn = state.connection || {};
+    var connected = Boolean(conn.connected);
+    var hasErr = Boolean(conn.lastError && !connected);
+    refs.statusDot.className = "status-dot " + (connected ? "status-dot-ok" : hasErr ? "status-dot-err" : "status-dot-warn");
+    setTextIfChanged(refs.statusText, conn.statusMessage || (connected ? t("status.connected") : t("status.disconnected")));
+
+    var backendMode = conn.backendMode === "lamp_array"
+      ? "lamp_array"
+      : conn.backendMode === "hid"
+        ? "hid"
+        : "sdk";
+    setTextIfChanged(
+      refs.backendBadge,
+      backendMode === "lamp_array"
+        ? t("status.backendLampArray")
+        : backendMode === "hid"
+          ? t("status.backendHid")
+          : t("status.backendSdk")
+    );
+    refs.backendBadge.classList.toggle("hw-badge-lamp", backendMode === "lamp_array");
+    refs.backendBadge.classList.toggle("hw-badge-hid", backendMode === "hid");
+
+    var fps = Number(conn.actualFps);
+    setTextIfChanged(refs.tFps.value, Number.isFinite(fps) && fps > 0 ? Math.round(fps) + " FPS" : "—");
+    setTextIfChanged(refs.tFrames.value, formatInt(conn.framesSent || 0));
+
+    var idleSecs = Math.max(0, Math.floor(Number(conn.idleSecs) || 0));
+    setTextIfChanged(refs.tIdle.value, conn.isAfk ? t("status.afk") + " · " + idleSecs + "s" : idleSecs + "s");
+
+    // Hardware bar support badge
+    refs.barBadge.style.display = conn.lightbarSupported === false ? "" : "none";
+
+    // Errors / warnings
+    var showErr = Boolean(conn.lastError);
+    var showWarn = Boolean(conn.conflictWarning);
+    refs.alertsRow.style.display = showErr || showWarn ? "" : "none";
+    refs.errAlert.style.display = showErr ? "" : "none";
+    if (showErr) setTextIfChanged(refs.errAlertText, String(conn.lastError));
+    refs.warnAlert.style.display = showWarn ? "" : "none";
+    if (showWarn) setTextIfChanged(refs.warnAlertText, String(conn.conflictWarning));
+
+    // Mode breakdown (prefer backend keyByMode / barByMode)
+    var counts = state.counts || {};
+    var keyByMode = counts.keyByMode && typeof counts.keyByMode === "object"
+      ? counts.keyByMode
+      : tallyByMode(state.keyModes);
+    var barByMode = counts.barByMode && typeof counts.barByMode === "object"
+      ? counts.barByMode
+      : tallyByMode(state.barModes);
+    var modesSig = JSON.stringify(keyByMode) + "|" + JSON.stringify(barByMode);
+    if (refs.modesSig !== modesSig) {
+      refs.modesSig = modesSig;
+      var kTotal = Array.isArray(state.keyModes) ? state.keyModes.length : 97;
+      var bTotal = Array.isArray(state.barModes) ? state.barModes.length : 30;
+      setTextIfChanged(refs.modesKeysLabel, t("dash.modes.keys", { count: kTotal }));
+      setTextIfChanged(refs.modesBarLabel, t("dash.modes.bar", { count: bTotal }));
+      renderModeChips(refs.modesKeysList, keyByMode);
+      renderModeChips(refs.modesBarList, barByMode);
     }
 
-    ensureMiniLayout(layout);
+    // Profile manager
+    var busy = state.fileOpBusy === true;
+    refs.cfgBusy.style.display = busy ? "" : "none";
+    for (var i = 0; i < refs.cfgButtons.length; i++) refs.cfgButtons[i].disabled = busy;
 
-    // 1. Connection Card
-    const conn = state.connection || {};
-    const isConnected = Boolean(conn.connected);
-    refs.statusDot.classList.toggle("connected", isConnected);
-    refs.statusDot.classList.toggle("disconnected", !isConnected);
-
-    setTextIfChanged(
-      refs.statusMessage,
-      conn.statusMessage || (isConnected ? t("dash.conn.connected") : t("dash.conn.disconnected"))
-    );
-    setTextIfChanged(refs.framesValue, formatInt(conn.framesSent || 0));
-
-    const hasErr = Boolean(conn.lastError);
-    const hasWarn = Boolean(conn.conflictWarning);
-    refs.alertsStack.style.display = hasErr || hasWarn ? "" : "none";
-
-    if (hasErr) {
-      refs.errorAlert.root.style.display = "";
-      setTextIfChanged(refs.errorAlert.text, String(conn.lastError));
+    var fb = state.configFeedback || {};
+    if (fb.lastMessage) {
+      refs.cfgFeedback.style.display = "";
+      refs.cfgFeedback.classList.toggle("alert-err", Boolean(fb.lastIsError));
+      refs.cfgFeedback.classList.toggle("alert-ok", !fb.lastIsError);
+      setTextIfChanged(refs.cfgFeedbackText, String(fb.lastMessage));
     } else {
-      refs.errorAlert.root.style.display = "none";
+      refs.cfgFeedback.style.display = "none";
     }
 
-    if (hasWarn) {
-      refs.warningAlert.root.style.display = "";
-      setTextIfChanged(refs.warningAlert.text, String(conn.conflictWarning));
+    var cfgPath = typeof state.configPath === "string" ? state.configPath.trim() : "";
+    if (cfgPath) {
+      refs.pathWell.style.display = "";
+      setTextIfChanged(refs.pathValue, cfgPath);
     } else {
-      refs.warningAlert.root.style.display = "none";
+      refs.pathWell.style.display = "none";
     }
 
-    // 2. Activity & AFK Card
-    const isAfk = Boolean(conn.isAfk);
-    setTextIfChanged(refs.afkBadge, isAfk ? t("header.afkIdle") : t("header.afkActive"));
-    refs.afkBadge.classList.toggle("badge-afk", isAfk);
-    refs.afkBadge.classList.toggle("badge-active", !isAfk);
-
-    const idleSecs = Math.max(0, Math.floor(Number(conn.idleSecs) || 0));
-    setTextIfChanged(refs.idleValue, idleSecs + " s");
-
-    const afkEnabled = Boolean(state.afkEnabled);
-    const afkTimeout = Math.max(0, Math.floor(Number(state.afkTimeoutSecs) || 0));
-    setTextIfChanged(
-      refs.autoAfkValue,
-      afkEnabled ? t("dash.afk.enabled", { secs: afkTimeout }) : t("dash.afk.disabled")
-    );
-
-    // 3. Config Widget
-    const busy = state.fileOpBusy === true;
-    refs.cfgCard.classList.toggle("is-busy", busy);
-    refs.cfgBusyBadge.style.display = busy ? "" : "none";
-    for (let i = 0; i < refs.cfgButtons.length; i++) {
-      refs.cfgButtons[i].disabled = busy;
+    if (fb.lastSavedPath) {
+      refs.lastSavedRow.style.display = "";
+      setTextIfChanged(refs.lastSavedVal, fb.lastSavedPath + (fb.lastSavedTime ? " · " + fb.lastSavedTime : ""));
+    } else {
+      refs.lastSavedRow.style.display = "none";
     }
 
-    const fb = state.configFeedback || {};
-    setFeedbackAlert(refs.cfgFeedback, fb.lastMessage || "", Boolean(fb.lastIsError));
-
-    setTextIfChanged(refs.pathValue, state.configPath || "--");
-    setTextIfChanged(
-      refs.lastFileValue,
-      fb.lastSavedPath || t("dash.cfg.noneSession")
-    );
-    setTextIfChanged(refs.lastTimeValue, fb.lastSavedTime || "--");
-
-    // 4. Mini-keyboard & light bar live preview
-    const keyModes = Array.isArray(state.keyModes) ? state.keyModes : [];
-    const keyColors = Array.isArray(state.keyColors) ? state.keyColors : [];
-    for (let i = 0; i < refs.miniKeys.length; i++) {
-      const entry = refs.miniKeys[i];
-      const idx = entry.index;
-      const mode = keyModes[idx];
-      const color = keyColors[idx];
-      const isRb = isDynamicMode(mode);
-      entry.root.classList.toggle("is-rainbow", isRb);
-      entry.cap.classList.toggle("is-rainbow", isRb);
-      applyLiveColorStyle(entry.cap, color, isRb);
+    // Fallback frame paint from AppStatePayload if keyColors/barColors are present
+    if (Array.isArray(state.keyColors) && state.keyColors.length > 0) {
+      for (var k = 0; k < Math.min(97, state.keyColors.length); k++) {
+        var kc = state.keyColors[k];
+        if (!Array.isArray(kc) || kc.length < 3) continue;
+        var kp = packRgb(kc[0], kc[1], kc[2]);
+        if (prevKeyColors[k] !== kp) {
+          prevKeyColors[k] = kp;
+          var kn = refs.miniKeys[k];
+          if (kn) applyMiniColor(kn, kp, false);
+        }
+      }
     }
-
-    const barModes = Array.isArray(state.barModes) ? state.barModes : [];
-    const barColors = Array.isArray(state.barColors) ? state.barColors : [];
-    for (let j = 0; j < refs.miniZones.length; j++) {
-      const entry = refs.miniZones[j];
-      const idx = entry.index;
-      const mode = barModes[idx];
-      const color = barColors[idx];
-      const isRb = isDynamicMode(mode);
-      entry.root.classList.toggle("is-rainbow", isRb);
-      applyLiveColorStyle(entry.root, color, isRb);
+    if (Array.isArray(state.barColors) && state.barColors.length > 0) {
+      for (var b = 0; b < Math.min(30, state.barColors.length); b++) {
+        var bc = state.barColors[b];
+        if (!Array.isArray(bc) || bc.length < 3) continue;
+        var bp = packRgb(bc[0], bc[1], bc[2]);
+        if (prevBarColors[b] !== bp) {
+          prevBarColors[b] = bp;
+          var bn = refs.miniZones[b];
+          if (bn) applyMiniColor(bn, bp, true);
+        }
+      }
     }
-
-    // 5. Stat counters & ratio bar
-    const keyTally = countModes(keyModes);
-    const barTally = countModes(barModes);
-    const counts = state.counts || {};
-    const keyStatic = keyModes.length > 0
-      ? keyTally.staticCount
-      : Number(counts.keyStatic) || 0;
-    const keyRainbow = keyModes.length > 0
-      ? keyTally.rainbowCount
-      : Number(counts.keyRainbow) || 0;
-    const barStatic = barModes.length > 0
-      ? barTally.staticCount
-      : Number(counts.barStatic) || 0;
-    const barRainbow = barModes.length > 0
-      ? barTally.rainbowCount
-      : Number(counts.barRainbow) || 0;
-
-    setTextIfChanged(refs.statKeyStatic, String(keyStatic));
-    setTextIfChanged(refs.statKeyRainbow, String(keyRainbow));
-    setTextIfChanged(refs.statBarStatic, String(barStatic));
-    setTextIfChanged(refs.statBarRainbow, String(barRainbow));
-
-    const staticTotal = keyStatic + barStatic;
-    const rainbowTotal = keyRainbow + barRainbow;
-    const grandTotal = staticTotal + rainbowTotal;
-    const staticPct = grandTotal > 0 ? Math.round((staticTotal / grandTotal) * 100) : 0;
-    const rainbowPct = grandTotal > 0 ? 100 - staticPct : 0;
-
-    setTextIfChanged(
-      refs.ratioStaticLabel,
-      t("dash.sum.ratioStatic", { count: staticTotal, pct: staticPct })
-    );
-    setTextIfChanged(
-      refs.ratioRainbowLabel,
-      t("dash.sum.ratioRainbow", { count: rainbowTotal, pct: rainbowPct })
-    );
-    refs.ratioStaticSeg.style.width = staticPct + "%";
-    refs.ratioRainbowSeg.style.width = rainbowPct + "%";
-
-    // 6. Distinct configured color palette breakdown
-    updateSwatches(keyModes, barModes, rainbowTotal);
   };
 })();

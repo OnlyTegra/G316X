@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::backend::RenderTelemetry;
 use crate::effects::reactive_ripple::GlobalKeyListener;
 use crate::layout::{KEY_COUNT, LIGHT_BAR_COUNT};
 use crate::logger;
@@ -118,7 +119,7 @@ pub const LOGI_BITMAP_CELLS: [&[(usize, usize)]; KEY_COUNT] = [
     &[(12, 0)], // 64: F12
 
     // Navigation (indices 65..=69)
-    &[(14, 2)], // 65: Delete
+    &[(15, 0)], // 65: Delete
     &[(16, 5)], // 66: Arrow Right
     &[(14, 5)], // 67: Arrow Left
     &[(15, 5)], // 68: Arrow Down
@@ -390,7 +391,64 @@ mod ffi {
     type FnRestoreLighting = unsafe extern "C" fn() -> bool;
     type FnShutdown = unsafe extern "C" fn();
 
+    const CANDIDATE_CACHE_TTL: Duration = Duration::from_secs(60);
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+    const KEY_READ: u32 = 0x0002_0019;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    const ERROR_SUCCESS: i32 = 0;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            h_key: isize,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+
+        fn RegQueryValueExW(
+            h_key: isize,
+            lp_value_name: *const u16,
+            lp_reserved: *const u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+
+        fn RegCloseKey(h_key: isize) -> i32;
+    }
+
+    struct RegKey(isize);
+
+    impl Drop for RegKey {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    let _ = RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    static CANDIDATE_CACHE: Mutex<Option<(Instant, Vec<PathBuf>)>> = Mutex::new(None);
+
+    pub fn invalidate_candidate_cache() {
+        let mut guard = CANDIDATE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = None;
+    }
+
     pub fn candidate_dll_paths() -> Vec<PathBuf> {
+        {
+            let guard = CANDIDATE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((cached_at, ref paths)) = *guard {
+                if cached_at.elapsed() < CANDIDATE_CACHE_TTL {
+                    return paths.clone();
+                }
+            }
+        }
+
         let mut paths = Vec::new();
 
         if let Ok(custom) = std::env::var("G316X_LOGI_LED_DLL") {
@@ -422,31 +480,78 @@ mod ffi {
         ));
         paths.push(PathBuf::from("LogitechLedEnginesWrapper.dll"));
         paths.push(PathBuf::from("sdk_legacy_led_x64.dll"));
+
+        let mut guard = CANDIDATE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = Some((Instant::now(), paths.clone()));
         paths
     }
 
     fn query_registry_dll_path() -> Option<PathBuf> {
-        let output = std::process::Command::new("reg")
-            .args([
-                "query",
-                r"HKLM\SOFTWARE\Classes\CLSID\{a6519e67-7632-4375-afdf-caa889744403}\ServerBinary",
-                "/ve",
-            ])
-            .output()
-            .ok()?;
-        if !output.status.success() {
+        use std::ptr;
+
+        let subkey: Vec<u16> = r"SOFTWARE\Classes\CLSID\{a6519e67-7632-4375-afdf-caa889744403}\ServerBinary"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let mut hkey: isize = 0;
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                subkey.as_ptr(),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if status != ERROR_SUCCESS {
             return None;
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for line in stdout.lines() {
-            if let Some(pos) = line.find("REG_SZ") {
-                let raw = line[pos + "REG_SZ".len()..].trim().trim_matches('"');
-                if !raw.is_empty() {
-                    return Some(PathBuf::from(raw));
-                }
-            }
+        let key = RegKey(hkey);
+
+        let mut value_type: u32 = 0;
+        let mut data_len: u32 = 0;
+        let status = unsafe {
+            RegQueryValueExW(
+                key.0,
+                ptr::null(),
+                ptr::null(),
+                &mut value_type,
+                ptr::null_mut(),
+                &mut data_len,
+            )
+        };
+        if status != ERROR_SUCCESS || data_len == 0 || (value_type != REG_SZ && value_type != REG_EXPAND_SZ) {
+            return None;
         }
-        None
+
+        let word_count = (data_len as usize).div_ceil(2);
+        let mut buffer = vec![0u16; word_count];
+        let mut actual_bytes = (buffer.len() * 2) as u32;
+        let status = unsafe {
+            RegQueryValueExW(
+                key.0,
+                ptr::null(),
+                ptr::null(),
+                &mut value_type,
+                buffer.as_mut_ptr() as *mut u8,
+                &mut actual_bytes,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+
+        let valid_words = (actual_bytes as usize / 2).min(buffer.len());
+        let slice = &buffer[..valid_words];
+        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        let decoded = String::from_utf16_lossy(&slice[..end]);
+        let trimmed = decoded.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
     }
 
     pub fn is_sdk_dll_available() -> bool {
@@ -608,21 +713,38 @@ mod ffi {
             }
         }
 
+        pub fn reassert_target_and_save(&self) -> bool {
+            let mut ok = true;
+            if let Some(set_target) = self.set_target_device {
+                if !unsafe { set_target(LOGI_TARGET_DEVICES) } {
+                    ok = false;
+                }
+            }
+            if let Some(save) = self.save_current_lighting {
+                if !unsafe { save() } {
+                    ok = false;
+                }
+            }
+            ok
+        }
+
         pub fn set_lighting_for_keys_by_name(
             &self,
             prev_keys: &[LedColorUpdate],
             curr_keys: &[LedColorUpdate],
             force_all: bool,
-        ) -> bool {
+        ) -> Result<bool, ()> {
             let Some(set_key) = self.set_lighting_for_key_name else {
-                return false;
+                return Err(());
             };
+            let mut attempted = 0usize;
             let mut any_ok = false;
             for (idx, update) in curr_keys.iter().enumerate() {
                 if !force_all && prev_keys.get(idx) == Some(update) {
                     continue;
                 }
                 if let Some(Some(key_name)) = LOGI_KEY_NAMES.get(idx) {
+                    attempted += 1;
                     let ok = unsafe {
                         set_key(
                             *key_name,
@@ -636,7 +758,13 @@ mod ffi {
                     }
                 }
             }
-            any_ok
+            if attempted == 0 {
+                Ok(false)
+            } else if any_ok {
+                Ok(true)
+            } else {
+                Err(())
+            }
         }
 
         pub fn restore_lighting(&self) {
@@ -668,6 +796,8 @@ mod ffi {
     use super::*;
     use std::path::Path;
 
+    pub fn invalidate_candidate_cache() {}
+
     pub fn is_sdk_dll_available() -> bool {
         false
     }
@@ -687,6 +817,10 @@ mod ffi {
             Err("Logitech G LED SDK e' supportato solo su Windows.".to_string())
         }
 
+        pub fn reassert_target_and_save(&self) -> bool {
+            false
+        }
+
         pub fn set_lighting_from_bitmap(
             &self,
             _bitmap: &mut [u8; LOGI_LED_BITMAP_SIZE],
@@ -699,8 +833,8 @@ mod ffi {
             _prev_keys: &[LedColorUpdate],
             _curr_keys: &[LedColorUpdate],
             _force_all: bool,
-        ) -> bool {
-            false
+        ) -> Result<bool, ()> {
+            Err(())
         }
 
         pub fn restore_lighting(&self) {}
@@ -711,14 +845,21 @@ mod ffi {
 
 pub use ffi::is_sdk_dll_available;
 
+enum SendOutcome {
+    Sent,
+    Unchanged,
+    Failed,
+}
+
 fn run_sdk_thread(
     state: Arc<Mutex<KeyboardState>>,
     running: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     signal: Arc<RenderSignal>,
+    telemetry: Arc<RenderTelemetry>,
 ) {
     let _exit_guard = ExitFlagGuard(exited);
-    let _timer_guard = HighResTimerGuard::new();
+    let mut timer_guard: Option<HighResTimerGuard> = None;
     logger::info("SDK", "Thread Logitech G LED SDK avviato (target 60 FPS).");
 
     let use_keyname_mode = std::env::var("G316X_LOGI_MODE")
@@ -742,6 +883,9 @@ fn run_sdk_thread(
     let mut key_listener: Option<GlobalKeyListener> = None;
     let mut last_heartbeat = Instant::now();
     let mut heartbeat_frames: u64 = 0;
+    let mut fps_window_start = Instant::now();
+    let mut fps_window_frames: u64 = 0;
+    let mut last_actual_fps: f32 = 0.0;
 
     while running.load(Ordering::Acquire) {
         let tick_start = Instant::now();
@@ -818,6 +962,7 @@ fn run_sdk_thread(
 
         if reconnect_requested {
             logger::info("SDK", "Riconnessione manuale Logitech LED SDK richiesta.");
+            ffi::invalidate_candidate_cache();
             if let Some(mut lib) = sdk.take() {
                 lib.shutdown_sdk();
             }
@@ -838,6 +983,19 @@ fn run_sdk_thread(
             is_afk = false;
             needs_full_sync = true;
             prev_keys.clear();
+            let reassert_ok = sdk
+                .as_ref()
+                .map_or(true, |lib| lib.reassert_target_and_save());
+            if !reassert_ok {
+                logger::warn(
+                    "SDK",
+                    "Risveglio da AFK: reassert target/save fallito; pianifico riconnessione SDK.",
+                );
+                if let Some(mut old) = sdk.take() {
+                    old.shutdown_sdk();
+                }
+                retry_after = None;
+            }
         }
 
         let can_connect_now = retry_after.map_or(true, |t| Instant::now() >= t);
@@ -868,6 +1026,7 @@ fn run_sdk_thread(
                         None,
                     );
                     guard.set_conflict_warning(None);
+                    guard.set_lamparray_unavailable(false);
                 }
                 Err(err_msg) => {
                     retry_after = Some(Instant::now() + RECONNECT_RETRY_INTERVAL);
@@ -884,39 +1043,60 @@ fn run_sdk_thread(
 
         if let Some(lib) = sdk.as_ref() {
             if !is_afk && snapshot_taken {
-                let sent_ok = if use_keyname_mode {
+                let outcome = if use_keyname_mode {
                     let force = needs_full_sync || prev_keys.len() != curr_keys.len();
-                    lib.set_lighting_for_keys_by_name(&prev_keys, &curr_keys, force)
+                    match lib.set_lighting_for_keys_by_name(&prev_keys, &curr_keys, force) {
+                        Ok(true) => SendOutcome::Sent,
+                        Ok(false) => SendOutcome::Unchanged,
+                        Err(()) => SendOutcome::Failed,
+                    }
                 } else {
                     fill_logi_bitmap(&curr_keys, &mut curr_bitmap);
                     if !needs_full_sync && curr_bitmap == last_bitmap {
-                        true
+                        SendOutcome::Unchanged
                     } else if lib.set_lighting_from_bitmap(&mut curr_bitmap) {
                         last_bitmap = curr_bitmap;
-                        true
+                        SendOutcome::Sent
                     } else {
                         let force = needs_full_sync || prev_keys.len() != curr_keys.len();
-                        lib.set_lighting_for_keys_by_name(&prev_keys, &curr_keys, force)
+                        match lib.set_lighting_for_keys_by_name(&prev_keys, &curr_keys, force) {
+                            Ok(true) => SendOutcome::Sent,
+                            Ok(false) => SendOutcome::Unchanged,
+                            Err(()) => SendOutcome::Failed,
+                        }
                     }
                 };
 
-                if sent_ok {
-                    prev_keys.clear();
-                    prev_keys.extend_from_slice(&curr_keys);
-                    needs_full_sync = false;
-                    last_pushed_revision = Some(config_revision);
-                    heartbeat_frames = heartbeat_frames.saturating_add(1);
-                    let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
-                    guard.increment_frames_sent();
-                } else {
-                    logger::warn(
-                        "SDK",
-                        "Invio frame Logitech LED SDK fallito; nuovo tentativo di init tra 2s.",
-                    );
-                    if let Some(mut old) = sdk.take() {
-                        old.shutdown_sdk();
+                match outcome {
+                    SendOutcome::Sent => {
+                        prev_keys.clear();
+                        prev_keys.extend_from_slice(&curr_keys);
+                        needs_full_sync = false;
+                        last_pushed_revision = Some(config_revision);
+                        heartbeat_frames = heartbeat_frames.saturating_add(1);
+                        fps_window_frames = fps_window_frames.saturating_add(1);
+                        let win_secs = fps_window_start.elapsed().as_secs_f32();
+                        if win_secs >= 0.5 {
+                            last_actual_fps = fps_window_frames as f32 / win_secs;
+                            fps_window_start = Instant::now();
+                            fps_window_frames = 0;
+                        }
+                        telemetry.record_frame(last_actual_fps);
                     }
-                    retry_after = Some(Instant::now() + RECONNECT_RETRY_INTERVAL);
+                    SendOutcome::Unchanged => {
+                        needs_full_sync = false;
+                        last_pushed_revision = Some(config_revision);
+                    }
+                    SendOutcome::Failed => {
+                        logger::warn(
+                            "SDK",
+                            "Invio frame Logitech LED SDK fallito; nuovo tentativo di init tra 2s.",
+                        );
+                        if let Some(mut old) = sdk.take() {
+                            old.shutdown_sdk();
+                        }
+                        retry_after = Some(Instant::now() + RECONNECT_RETRY_INTERVAL);
+                    }
                 }
             }
         }
@@ -939,9 +1119,13 @@ fn run_sdk_thread(
         }
 
         if is_afk {
+            timer_guard = None;
             signal.wait_timeout_since(seen_seq, AFK_POLL_INTERVAL);
             next_frame = Instant::now();
         } else if active_dynamic && sdk.is_some() {
+            if timer_guard.is_none() {
+                timer_guard = Some(HighResTimerGuard::new());
+            }
             next_frame += TARGET_DYNAMIC_INTERVAL;
             let now = Instant::now();
             if next_frame < now {
@@ -952,6 +1136,7 @@ fn run_sdk_thread(
                 next_frame = Instant::now();
             }
         } else {
+            timer_guard = None;
             signal.wait_timeout_since(seen_seq, STATIC_IDLE_POLL_INTERVAL);
             next_frame = Instant::now();
         }
@@ -975,6 +1160,13 @@ pub struct LogiLedSdkService {
 
 impl LogiLedSdkService {
     pub fn start(state: Arc<Mutex<KeyboardState>>) -> Self {
+        Self::start_with_telemetry(state, Arc::new(RenderTelemetry::new(60)))
+    }
+
+    pub fn start_with_telemetry(
+        state: Arc<Mutex<KeyboardState>>,
+        telemetry: Arc<RenderTelemetry>,
+    ) -> Self {
         let running = Arc::new(AtomicBool::new(true));
         let exited = Arc::new(AtomicBool::new(false));
         let signal = state
@@ -986,11 +1178,12 @@ impl LogiLedSdkService {
         let t_exited = Arc::clone(&exited);
         let t_state = Arc::clone(&state);
         let t_signal = Arc::clone(&signal);
+        let t_telemetry = Arc::clone(&telemetry);
 
         let handle = match thread::Builder::new()
             .name("g316x-logi-sdk".to_string())
             .spawn(move || {
-                run_sdk_thread(t_state, t_running, t_exited, t_signal);
+                run_sdk_thread(t_state, t_running, t_exited, t_signal, t_telemetry);
             }) {
             Ok(h) => Some(h),
             Err(err) => {

@@ -88,6 +88,25 @@ fn compute_ring_thickness(ripple_fade_ms: u16) -> f32 {
     MIN_RING_THICKNESS + fade_t * (MAX_RING_THICKNESS - MIN_RING_THICKNESS)
 }
 
+#[inline]
+fn soft_clip_ripple_rgb(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let r = r.max(0.0);
+    let g = g.max(0.0);
+    let b = b.max(0.0);
+    let max_c = r.max(g).max(b);
+    if max_c <= 255.0 || !max_c.is_finite() {
+        return (r.min(255.0), g.min(255.0), b.min(255.0));
+    }
+    let knee = 255.0;
+    let compressed = knee * (max_c / (max_c + knee * 0.5));
+    let k = compressed / max_c;
+    (
+        (r * k).clamp(0.0, 255.0),
+        (g * k).clamp(0.0, 255.0),
+        (b * k).clamp(0.0, 255.0),
+    )
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct Ripple {
     active: bool,
@@ -98,8 +117,6 @@ struct Ripple {
     ring_thickness: f32,
     max_radius: f32,
     hue_seed: f32,
-    born_at: Option<Instant>,
-    max_ttl: Duration,
     max_ttl_secs: f32,
     cached_radius: f32,
     cached_inner_r: f32,
@@ -126,10 +143,9 @@ impl Ripple {
         } else {
             1.0
         };
-        // Keep ring bright across the full keyboard with only a subtle
-        // taper in the final 15% of max_radius.
-        let edge_fade = if end_progress > 0.85 {
-            1.0 - 0.25 * smoothstep((end_progress - 0.85) / 0.15)
+        // Smooth taper down to 0.0 across the outer 25% of max_radius.
+        let edge_fade = if end_progress > 0.75 {
+            1.0 - smoothstep((end_progress - 0.75) / 0.25)
         } else {
             1.0
         };
@@ -220,7 +236,7 @@ impl ReactiveRippleEffect {
         };
 
         let ttl_secs = ((max_radius + ring_thickness) / speed + 0.5).clamp(0.5, 12.0);
-        let max_ttl = Duration::from_secs_f32(ttl_secs).min(MAX_RIPPLE_TTL);
+        let max_ttl_secs = ttl_secs.min(MAX_RIPPLE_TTL.as_secs_f32());
 
         let ripple = &mut self.ripples[slot];
         *ripple = Ripple {
@@ -232,13 +248,73 @@ impl ReactiveRippleEffect {
             ring_thickness,
             max_radius,
             hue_seed,
-            born_at: Some(Instant::now()),
-            max_ttl,
-            max_ttl_secs: ttl_secs,
+            max_ttl_secs,
             ..Ripple::default()
         };
         ripple.update_cache();
         self.rebuild_active_slots();
+    }
+
+    /// Samples overlapping ripples composited additively over `bg_color` with soft-clipping.
+    pub fn sample_with_bg(
+        &self,
+        led: LedSpatialInfo,
+        ctx: &EffectContext,
+        params: &EffectParams,
+        bg_color: RgbColor,
+    ) -> RgbColor {
+        if self.active_len == 0 {
+            return bg_color;
+        }
+
+        let mut acc_r = bg_color.r as f32;
+        let mut acc_g = bg_color.g as f32;
+        let mut acc_b = bg_color.b as f32;
+
+        for &slot in &self.active_slots[..self.active_len] {
+            let ripple = &self.ripples[slot as usize];
+            if !ripple.active || ripple.max_radius <= 0.0 || ripple.ring_thickness <= 0.0 {
+                continue;
+            }
+
+            let dx = led.x - ripple.origin_x;
+            let dy = led.y - ripple.origin_y;
+            if dx.abs() >= ripple.cached_outer_r || dy.abs() >= ripple.cached_outer_r {
+                continue;
+            }
+
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq < ripple.cached_inner_sq || dist_sq >= ripple.cached_outer_sq {
+                continue;
+            }
+
+            let d = dist_sq.sqrt();
+            let delta = (d - ripple.cached_radius).abs();
+            if delta >= ripple.ring_thickness {
+                continue;
+            }
+
+            let t = (delta * ripple.cached_inv_thickness).clamp(0.0, 1.0);
+            let ring = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+            let intensity = ring * ripple.cached_edge_fade;
+
+            match params.ripple_color_mode {
+                RippleColorMode::Rainbow => {
+                    let hue = (ripple.hue_seed + ctx.phase_deg + d * 22.0).rem_euclid(360.0);
+                    let (r, g, b) = hsv_to_rgb_f32(hue, 1.0, intensity);
+                    acc_r += r;
+                    acc_g += g;
+                    acc_b += b;
+                }
+                RippleColorMode::Static => {
+                    acc_r += params.ripple_color.r as f32 * intensity;
+                    acc_g += params.ripple_color.g as f32 * intensity;
+                    acc_b += params.ripple_color.b as f32 * intensity;
+                }
+            }
+        }
+
+        rgb_f32_to_u8(soft_clip_ripple_rgb(acc_r, acc_g, acc_b))
     }
 
     /// Returns `true` if at least one ripple is currently expanding.
@@ -276,7 +352,6 @@ impl Effect for ReactiveRippleEffect {
             let radius = ripple.age_secs * ripple.speed;
             if radius - ripple.ring_thickness > ripple.max_radius
                 || ripple.age_secs >= ripple.max_ttl_secs
-                || ripple.born_at.map_or(true, |t| t.elapsed() >= ripple.max_ttl)
             {
                 ripple.active = false;
                 any_expired = true;
@@ -290,61 +365,7 @@ impl Effect for ReactiveRippleEffect {
     }
 
     fn sample(&self, led: LedSpatialInfo, ctx: &EffectContext, params: &EffectParams) -> RgbColor {
-        if self.active_len == 0 {
-            return RgbColor::new(0, 0, 0);
-        }
-
-        let mut acc_r = 0.0_f32;
-        let mut acc_g = 0.0_f32;
-        let mut acc_b = 0.0_f32;
-
-        for &slot in &self.active_slots[..self.active_len] {
-            let ripple = &self.ripples[slot as usize];
-            if !ripple.active || ripple.max_radius <= 0.0 || ripple.ring_thickness <= 0.0 {
-                continue;
-            }
-
-            let dx = led.x - ripple.origin_x;
-            let dy = led.y - ripple.origin_y;
-            if dx.abs() >= ripple.cached_outer_r || dy.abs() >= ripple.cached_outer_r {
-                continue;
-            }
-
-            let dist_sq = dx * dx + dy * dy;
-            if dist_sq < ripple.cached_inner_sq || dist_sq >= ripple.cached_outer_sq {
-                continue;
-            }
-
-            let d = dist_sq.sqrt();
-            let delta = (d - ripple.cached_radius).abs();
-
-            // Strict black wake: anything outside the symmetric hollow ring
-            // must be exact (0, 0, 0).
-            if delta >= ripple.ring_thickness {
-                continue;
-            }
-
-            let t = (delta * ripple.cached_inv_thickness).clamp(0.0, 1.0);
-            let ring = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
-            let intensity = ring * ripple.cached_edge_fade;
-
-            match params.ripple_color_mode {
-                RippleColorMode::Rainbow => {
-                    let hue = (ripple.hue_seed + ctx.phase_deg + d * 22.0).rem_euclid(360.0);
-                    let (r, g, b) = hsv_to_rgb_f32(hue, 1.0, intensity);
-                    acc_r = (acc_r + r).min(255.0);
-                    acc_g = (acc_g + g).min(255.0);
-                    acc_b = (acc_b + b).min(255.0);
-                }
-                RippleColorMode::Static => {
-                    acc_r = (acc_r + params.ripple_color.r as f32 * intensity).min(255.0);
-                    acc_g = (acc_g + params.ripple_color.g as f32 * intensity).min(255.0);
-                    acc_b = (acc_b + params.ripple_color.b as f32 * intensity).min(255.0);
-                }
-            }
-        }
-
-        rgb_f32_to_u8((acc_r, acc_g, acc_b))
+        self.sample_with_bg(led, ctx, params, RgbColor::new(0, 0, 0))
     }
 }
 
@@ -431,8 +452,9 @@ pub fn map_scan_code_to_key_index(scan_code: u32, is_extended: bool) -> Option<u
         0x52 => Some(85), // Numpad 0
         0x53 => Some(if is_extended { 65 } else { 86 }), // Delete / Numpad Decimal
 
-        // ISO special key left of Z
+        // ISO / Turkish special keys
         0x56 => Some(87), // ISO Key Left Of Z
+        0x73 => Some(88), // Turkish Key Above Right Shift (0x65)
 
         // Windows key (map RWin to LWin slot so RWin works cleanly)
         0x5B | 0x5C if is_extended => Some(92), // Left Win / Right Win
@@ -526,8 +548,9 @@ pub fn map_vk_to_key_index(vk: u32, is_extended: bool) -> Option<usize> {
         0x60 => Some(85), // VK_NUMPAD0
         0x6E => Some(86), // VK_DECIMAL
 
-        // ISO special key left of Z
+        // ISO / Turkish special keys
         0xE2 => Some(87), // VK_OEM_102
+        0xC1 => Some(88), // VK_ABNT_C1 / Turkish Key Above Right Shift (0x65)
 
         // Modifiers
         0xA2 => Some(89),                               // VK_LCONTROL
@@ -731,7 +754,7 @@ mod platform {
                     }
 
                     if let Some(signal) = notify_signal {
-                        signal.notify();
+                        signal.try_notify();
                     }
                 }
             }
@@ -1264,7 +1287,7 @@ mod tests {
         let s_idx = map_vk_to_key_index(0x53, false).expect("S key index");
         let d_idx = map_vk_to_key_index(0x44, false).expect("D key index");
 
-        // Trigger overlapping ripples; additive f32 clamping must saturate at 255 without overflow.
+        // Trigger overlapping ripples; soft-clipping preserves hue ratios without clipping to flat white.
         effect.trigger_key_index(a_idx, 0.0, &params);
         effect.trigger_key_index(a_idx, 60.0, &params);
         effect.trigger_key_index(s_idx, 120.0, &params);
@@ -1272,7 +1295,9 @@ mod tests {
         assert_eq!(effect.active_count(), 4);
 
         let saturated = effect.sample(key_spatial(a_idx), &ctx, &params);
-        assert_eq!(saturated, RgbColor::new(255, 255, 255));
+        assert!(saturated.r >= saturated.g && saturated.g >= saturated.b);
+        assert!(saturated.r > 0 && saturated.r <= 255);
+        assert_ne!(saturated, RgbColor::new(255, 255, 255));
 
         // Verify all MAX_RIPPLES + overflow recycling works cleanly without panic.
         for i in 0..(MAX_RIPPLES + 8) {

@@ -190,7 +190,7 @@ pub fn spawn_save_as_dialog_with_wake(
                     logger::error("save-dialog", &msg);
                     FileDialogOutcome::Error(msg)
                 } else {
-                    match fs::write(&path, json_content.as_bytes()) {
+                    match crate::win_platform::write_file_atomic(&path, json_content.as_bytes()) {
                         Ok(()) => {
                             logger::info(
                                 "save-dialog",

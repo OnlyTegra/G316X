@@ -14,6 +14,7 @@ mod win_platform;
 
 use std::borrow::Cow;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,14 +25,15 @@ use tao::window::WindowBuilder;
 use wry::http::{header, Request, Response, StatusCode};
 use wry::{WebContext, WebView, WebViewBuilder};
 
-use crate::backend::RgbBackendService;
+use crate::backend::{RenderTelemetry, RgbBackendService};
 use crate::ipc::{IpcController, IpcSideEffect};
 use crate::state::KeyboardState;
 use crate::tray::{TrayCommand, TrayService};
 
 pub const APP_WINDOW_TITLE: &str = concat!("Logitech G316 X 98 v", env!("CARGO_PKG_VERSION"));
 
-const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const FRAME_POLL_INTERVAL: Duration = Duration::from_millis(33);
+const STATE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 
 enum UserEvent {
     Tray(TrayCommand),
@@ -131,8 +133,19 @@ fn push_state(webview: &WebView, ipc: &IpcController) {
     }
 }
 
+fn push_frame_if_changed(webview: &WebView, ipc: &mut IpcController, force: bool) {
+    if let Some(raw_json) = ipc.build_frame_json_if_changed(force) {
+        let json = sanitize_js_json(&raw_json);
+        let script = format!("window.__g316xOnFrame && window.__g316xOnFrame({json});");
+        if let Err(err) = webview.evaluate_script(&script) {
+            logger::warn("UI", &format!("Errore push frame WebView: {err}"));
+        }
+    }
+}
+
 fn perform_shutdown(
     shutdown_done: &mut bool,
+    shutdown_complete: &Arc<AtomicBool>,
     tray_service: &mut TrayService,
     rgb_service: &mut RgbBackendService,
 ) {
@@ -149,13 +162,42 @@ fn perform_shutdown(
     );
     rgb_service.shutdown();
     logger::info("main", "Chiusura pulita completata.");
+    logger::flush();
+    shutdown_complete.store(true, Ordering::Release);
 }
 
 fn main() {
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.iter().any(|a| a == "--probe-lightbar-sdk") {
+        let mut hold_ms: u64 = 0;
+        for i in 0..raw_args.len() {
+            if raw_args[i] == "--hold-ms" {
+                if let Some(val) = raw_args.get(i + 1) {
+                    hold_ms = val.parse::<u64>().unwrap_or(0);
+                }
+            } else if let Some(val) = raw_args[i].strip_prefix("--hold-ms=") {
+                hold_ms = val.parse::<u64>().unwrap_or(0);
+            }
+        }
+        let code = backend::sdk_probe::run_lightbar_sdk_probe(hold_ms);
+        std::process::exit(code);
+    }
+
     let log_path = logger::init();
     logger::install_panic_hook();
 
-    let raw_args: Vec<String> = std::env::args().collect();
+    let _single_instance = match win_platform::SingleInstanceGuard::acquire() {
+        Ok(guard) => guard,
+        Err(()) => {
+            logger::warn(
+                "main",
+                "Un'altra istanza di Logitech G316 X 98 RGB e' gia' in esecuzione. Uscita.",
+            );
+            logger::flush();
+            return;
+        }
+    };
+
     let launch_opts = tray::parse_launch_args();
 
     let exe_str = match std::env::current_exe() {
@@ -225,15 +267,28 @@ fn main() {
         }
     }
 
+    let initial_backend_pref = initial_state.backend_preference();
+    let initial_lang = initial_state.language().to_string();
+    tray::set_tray_language(&initial_lang);
+
+    let telemetry = Arc::new(RenderTelemetry::new(60));
     let shared_state = Arc::new(Mutex::new(initial_state));
     logger::info("main", "Avvio RgbBackendService...");
-    let mut hid_service = RgbBackendService::start(Arc::clone(&shared_state));
+    let mut hid_service = RgbBackendService::start_with_preference(
+        Arc::clone(&shared_state),
+        initial_backend_pref,
+        Arc::clone(&telemetry),
+    );
+    if let Ok(mut g) = shared_state.lock() {
+        g.set_backend_kind(hid_service.backend_kind());
+    }
     let (running_flag, exited_flag) = hid_service.signal_handles();
     win_platform::install_ctrl_c_handler(running_flag, exited_flag);
     logger::info("main", "RgbBackendService avviato.");
 
+    let shutdown_complete = Arc::new(AtomicBool::new(false));
     logger::info("main", "Avvio TrayService...");
-    let mut tray_service = tray::TrayService::start();
+    let mut tray_service = tray::TrayService::start_with_shutdown_flag(Arc::clone(&shutdown_complete));
     let tray_active = tray_service.is_active();
     logger::info(
         "main",
@@ -269,7 +324,12 @@ fn main() {
         Err(err) => {
             logger::error("main", &format!("Errore creazione finestra tao: {err}"));
             let mut shutdown_done = false;
-            perform_shutdown(&mut shutdown_done, &mut tray_service, &mut hid_service);
+            perform_shutdown(
+                &mut shutdown_done,
+                &shutdown_complete,
+                &mut tray_service,
+                &mut hid_service,
+            );
             return;
         }
     };
@@ -317,14 +377,20 @@ fn main() {
         Err(err) => {
             logger::error("main", &format!("Errore creazione WebView2: {err}"));
             let mut shutdown_done = false;
-            perform_shutdown(&mut shutdown_done, &mut tray_service, &mut hid_service);
+            perform_shutdown(
+                &mut shutdown_done,
+                &shutdown_complete,
+                &mut tray_service,
+                &mut hid_service,
+            );
             return;
         }
     };
 
     let wake_proxy = proxy.clone();
     let mut ipc = IpcController::new(
-        shared_state,
+        Arc::clone(&shared_state),
+        Arc::clone(&telemetry),
         config_path,
         startup_notice,
         Arc::new(move || {
@@ -334,6 +400,7 @@ fn main() {
 
     let mut window_hidden = start_hidden;
     let mut shutdown_done = false;
+    let mut last_state_heartbeat = Instant::now();
 
     logger::info("main", "Avvio event loop tao/wry...");
     event_loop.run(move |event, _, control_flow| {
@@ -343,6 +410,25 @@ fn main() {
                     IpcSideEffect::PushLayout => {
                         push_layout(&webview);
                         push_state(&webview, &ipc);
+                        push_frame_if_changed(&webview, &mut ipc, true);
+                        last_state_heartbeat = Instant::now();
+                    }
+                    IpcSideEffect::SwitchBackend(pref) => {
+                        logger::info(
+                            "main",
+                            &format!("Switch live backend RGB verso {pref:?}..."),
+                        );
+                        hid_service.shutdown();
+                        hid_service = RgbBackendService::start_with_preference(
+                            Arc::clone(&shared_state),
+                            pref,
+                            Arc::clone(&telemetry),
+                        );
+                        if let Ok(mut g) = shared_state.lock() {
+                            g.set_backend_kind(hid_service.backend_kind());
+                        }
+                        push_state(&webview, &ipc);
+                        last_state_heartbeat = Instant::now();
                     }
                     IpcSideEffect::MinimizeToTray => {
                         ipc.flush_auto_save();
@@ -359,11 +445,18 @@ fn main() {
                     IpcSideEffect::ExitApp => {
                         ipc.flush_auto_save();
                         logger::info("UI", "Richiesta uscita da interfaccia web (IPC)");
-                        perform_shutdown(&mut shutdown_done, &mut tray_service, &mut hid_service);
+                        perform_shutdown(
+                            &mut shutdown_done,
+                            &shutdown_complete,
+                            &mut tray_service,
+                            &mut hid_service,
+                        );
                         *control_flow = ControlFlow::Exit;
                     }
                     IpcSideEffect::None => {
                         push_state(&webview, &ipc);
+                        push_frame_if_changed(&webview, &mut ipc, false);
+                        last_state_heartbeat = Instant::now();
                     }
                 }
             }
@@ -374,11 +467,18 @@ fn main() {
                 window.set_focus();
                 logger::info("UI", "Finestra ripristinata dalla system tray");
                 push_state(&webview, &ipc);
+                push_frame_if_changed(&webview, &mut ipc, true);
+                last_state_heartbeat = Instant::now();
             }
             Event::UserEvent(UserEvent::Tray(TrayCommand::ExitApp)) => {
                 ipc.flush_auto_save();
                 logger::info("UI", "Ricevuto comando di uscita dalla system tray");
-                perform_shutdown(&mut shutdown_done, &mut tray_service, &mut hid_service);
+                perform_shutdown(
+                    &mut shutdown_done,
+                    &shutdown_complete,
+                    &mut tray_service,
+                    &mut hid_service,
+                );
                 *control_flow = ControlFlow::Exit;
             }
             Event::WindowEvent {
@@ -394,7 +494,12 @@ fn main() {
                 } else {
                     ipc.flush_auto_save();
                     logger::info("UI", "Ricevuto WindowEvent::CloseRequested");
-                    perform_shutdown(&mut shutdown_done, &mut tray_service, &mut hid_service);
+                    perform_shutdown(
+                        &mut shutdown_done,
+                        &shutdown_complete,
+                        &mut tray_service,
+                        &mut hid_service,
+                    );
                     *control_flow = ControlFlow::Exit;
                 }
             }
@@ -429,6 +534,7 @@ fn main() {
                             logger::info("UI", "Ricevuto ExitApp da coda tray");
                             perform_shutdown(
                                 &mut shutdown_done,
+                                &shutdown_complete,
                                 &mut tray_service,
                                 &mut hid_service,
                             );
@@ -438,20 +544,36 @@ fn main() {
                     }
                 }
 
-                if !window_hidden || dialog_finished {
+                if dialog_finished || (!window_hidden && last_state_heartbeat.elapsed() >= STATE_HEARTBEAT_INTERVAL) {
                     push_state(&webview, &ipc);
+                    last_state_heartbeat = Instant::now();
+                }
+                if !window_hidden && ipc.needs_live_frames() {
+                    push_frame_if_changed(&webview, &mut ipc, false);
                 }
             }
             Event::MainEventsCleared => {
-                *control_flow = if !window_hidden || ipc.is_file_op_busy() {
-                    ControlFlow::WaitUntil(Instant::now() + POLL_INTERVAL)
+                *control_flow = if !window_hidden {
+                    let interval = if ipc.needs_live_frames() {
+                        FRAME_POLL_INTERVAL
+                    } else {
+                        STATE_HEARTBEAT_INTERVAL
+                    };
+                    ControlFlow::WaitUntil(Instant::now() + interval)
+                } else if ipc.is_file_op_busy() {
+                    ControlFlow::WaitUntil(Instant::now() + STATE_HEARTBEAT_INTERVAL)
                 } else {
                     ControlFlow::Wait
                 };
             }
             Event::LoopDestroyed => {
                 ipc.flush_auto_save();
-                perform_shutdown(&mut shutdown_done, &mut tray_service, &mut hid_service);
+                perform_shutdown(
+                    &mut shutdown_done,
+                    &shutdown_complete,
+                    &mut tray_service,
+                    &mut hid_service,
+                );
             }
             _ => {}
         }

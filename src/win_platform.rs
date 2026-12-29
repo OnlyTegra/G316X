@@ -1,3 +1,5 @@
+use std::fs;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -42,6 +44,88 @@ extern "system" {
         handler_routine: Option<unsafe extern "system" fn(u32) -> i32>,
         add: i32,
     ) -> i32;
+    fn CreateMutexW(
+        lp_mutex_attributes: *const std::ffi::c_void,
+        b_initial_owner: i32,
+        lp_name: *const u16,
+    ) -> isize;
+    fn GetLastError() -> u32;
+    fn CloseHandle(h_object: isize) -> i32;
+}
+
+const ERROR_ALREADY_EXISTS: u32 = 183;
+const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\LogitechG316XRGB_SingleInstance";
+
+/// RAII guard backed by a named Windows mutex preventing duplicate instances.
+pub struct SingleInstanceGuard(isize);
+
+impl SingleInstanceGuard {
+    /// Attempts to acquire the global single-instance mutex.
+    /// Returns `Err(())` if another instance already holds it.
+    pub fn acquire() -> Result<Self, ()> {
+        let name: Vec<u16> = SINGLE_INSTANCE_MUTEX_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `name` is a valid null-terminated UTF-16 string.
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle == 0 {
+            return Err(());
+        }
+        let last_err = unsafe { GetLastError() };
+        if last_err == ERROR_ALREADY_EXISTS {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return Err(());
+        }
+        Ok(Self(handle))
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Atomically writes `bytes` to `path` via a sibling temporary file and rename.
+pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp_path = parent.join(format!(".{file_name}.tmp"));
+
+    if let Err(err) = fs::write(&tmp_path, bytes) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Impossibile scrivere file temporaneo '{}': {err}",
+            tmp_path.display()
+        ));
+    }
+
+    if let Err(rename_err) = fs::rename(&tmp_path, path) {
+        // On Windows, renaming over an existing file can fail on older FS paths;
+        // try removing the target and retrying rename before falling back to cleanup.
+        let _ = fs::remove_file(path);
+        if let Err(retry_err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Impossibile finalizzare file atomico '{}' ({rename_err}; retry: {retry_err})",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[link(name = "shell32")]
@@ -59,8 +143,9 @@ extern "system" {
 /// Opens an external HTTP/HTTPS URL in the user's default browser via Win32 `ShellExecuteW`.
 pub fn open_external_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
-    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
-        return Err(format!("URL non supportato (ammessi solo http/https): {trimmed}"));
+    let allowed_settings = trimmed == "ms-settings:personalization-lighting";
+    if !allowed_settings && !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err(format!("URL non supportato (ammessi solo http/https o ms-settings:personalization-lighting): {trimmed}"));
     }
 
     let op: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();

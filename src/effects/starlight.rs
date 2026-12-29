@@ -1,3 +1,5 @@
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
 use super::{
     color_wave::sample_color_wave_f32, rainbow_full::sample_rainbow_full_f32, rgb_f32_to_u8,
     Effect, EffectContext, EffectParams, LedSpatialInfo, StarlightLayerMode, MAX_STARLIGHT_COUNT,
@@ -11,10 +13,25 @@ const DURATION_JITTER_MIN: f32 = 0.85;
 const DURATION_JITTER_SPAN: f32 = 0.30;
 const RANDOM_PICK_ATTEMPTS: usize = 16;
 
+fn entropic_seed() -> u64 {
+    let sys_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(RNG_SEED);
+    let inst = Instant::now();
+    let inst_hash = (inst.elapsed().as_nanos() as u64) ^ ((&inst as *const Instant) as usize as u64);
+    let mut x = sys_nanos ^ inst_hash.rotate_left(17) ^ RNG_SEED;
+    // SplitMix64 finalizer
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    if x == 0 { RNG_SEED } else { x }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct StarSlot {
     active: bool,
-    birth_secs: f32,
+    birth_secs: f64,
     duration_secs: f32,
     phase_offset_deg: f32,
     cached_alpha: f32,
@@ -23,7 +40,8 @@ struct StarSlot {
 #[derive(Debug, Clone)]
 pub struct StarlightEffect {
     slots: [StarSlot; TOTAL_LED_SLOTS],
-    clock_secs: f32,
+    active_slots: [bool; TOTAL_LED_SLOTS],
+    clock_secs: f64,
     rng_state: u64,
     spawn_accum_secs: f32,
     cached_uniform_bg: Option<(f32, f32, f32)>,
@@ -40,11 +58,23 @@ impl StarlightEffect {
     pub fn new() -> Self {
         Self {
             slots: [StarSlot::default(); TOTAL_LED_SLOTS],
+            active_slots: [true; TOTAL_LED_SLOTS],
             clock_secs: 0.0,
-            rng_state: RNG_SEED,
+            rng_state: entropic_seed(),
             spawn_accum_secs: 0.0,
             cached_uniform_bg: None,
             frame_counter: 0,
+        }
+    }
+
+    /// Updates which LED slots are assigned to the Starlight effect so stars only
+    /// spawn on active slots. Inactive slots that were running are cleared immediately.
+    pub fn set_active_slots(&mut self, active: &[bool; TOTAL_LED_SLOTS]) {
+        self.active_slots = *active;
+        for (idx, allowed) in self.active_slots.iter().enumerate() {
+            if !*allowed && self.slots[idx].active {
+                self.slots[idx] = StarSlot::default();
+            }
         }
     }
 
@@ -68,13 +98,13 @@ impl StarlightEffect {
         let start = (self.next_u64() as usize) % TOTAL_LED_SLOTS;
         for _ in 0..RANDOM_PICK_ATTEMPTS {
             let idx = (self.next_u64() as usize) % TOTAL_LED_SLOTS;
-            if !self.slots[idx].active {
+            if self.active_slots[idx] && !self.slots[idx].active {
                 return Some(idx);
             }
         }
         for offset in 0..TOTAL_LED_SLOTS {
             let idx = (start + offset) % TOTAL_LED_SLOTS;
-            if !self.slots[idx].active {
+            if self.active_slots[idx] && !self.slots[idx].active {
                 return Some(idx);
             }
         }
@@ -113,7 +143,7 @@ impl Effect for StarlightEffect {
             return;
         }
 
-        self.clock_secs += dt_secs;
+        self.clock_secs += dt_secs as f64;
         self.frame_counter = self.frame_counter.wrapping_add(1);
 
         self.cached_uniform_bg = match params.starlight_bg_mode {
@@ -126,11 +156,15 @@ impl Effect for StarlightEffect {
         };
 
         let mut active_count = 0usize;
-        for slot in &mut self.slots {
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
             if !slot.active {
                 continue;
             }
-            let age = (self.clock_secs - slot.birth_secs).max(0.0);
+            if !self.active_slots[idx] {
+                *slot = StarSlot::default();
+                continue;
+            }
+            let age = (self.clock_secs - slot.birth_secs).max(0.0) as f32;
             if age >= slot.duration_secs {
                 *slot = StarSlot::default();
             } else {

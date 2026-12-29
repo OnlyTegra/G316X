@@ -33,6 +33,33 @@ pub enum TrayCommand {
 
 pub type TrayWakeCallback = Box<dyn Fn(TrayCommand) + Send + Sync>;
 
+use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
+
+static TRAY_LANG_IDX: AtomicU8 = AtomicU8::new(0);
+
+/// Sets the tray context menu language (`"en"`, `"it"`, `"es"`, `"fr"`, `"de"`).
+pub fn set_tray_language(code: &str) {
+    let idx = match code.trim().to_ascii_lowercase().as_str() {
+        "it" => 1,
+        "es" => 2,
+        "fr" => 3,
+        "de" => 4,
+        _ => 0,
+    };
+    TRAY_LANG_IDX.store(idx, AtomicOrdering::Release);
+}
+
+#[cfg(windows)]
+fn tray_menu_labels() -> (&'static str, &'static str) {
+    match TRAY_LANG_IDX.load(AtomicOrdering::Acquire) {
+        1 => ("Apri Logitech G316 X 98", "Esci (Rilascia a G HUB)"),
+        2 => ("Abrir Logitech G316 X 98", "Salir (Liberar a G HUB)"),
+        3 => ("Ouvrir Logitech G316 X 98", "Quitter (Libérer vers G HUB)"),
+        4 => ("Logitech G316 X 98 öffnen", "Beenden (An G HUB freigeben)"),
+        _ => ("Show Logitech G316 X 98", "Quit (Release to G HUB)"),
+    }
+}
+
 #[cfg(windows)]
 mod win32 {
     use super::*;
@@ -184,6 +211,7 @@ mod win32 {
     #[link(name = "user32")]
     extern "system" {
         fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
+        fn RegisterWindowMessageW(lp_string: *const u16) -> u32;
         fn UnregisterClassW(lp_class_name: *const u16, h_instance: Hinstance) -> i32;
         fn CreateWindowExW(
             dw_ex_style: u32,
@@ -258,6 +286,8 @@ mod win32 {
         wake_cb: Arc<Mutex<Option<TrayWakeCallback>>>,
         main_hwnd: Arc<AtomicIsize>,
         exit_requested: Arc<AtomicBool>,
+        shutdown_complete: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+        taskbar_created_msg: u32,
         nid: NotifyIconDataW,
         icon_added: bool,
         custom_icon: Hicon,
@@ -405,8 +435,9 @@ mod win32 {
             return;
         }
 
-        let open_label = to_wide_null("Show Logitech G316 X 98");
-        let exit_label = to_wide_null("Quit (Release to G HUB)");
+        let (open_str, exit_str) = tray_menu_labels();
+        let open_label = to_wide_null(open_str);
+        let exit_label = to_wide_null(exit_str);
 
         AppendMenuW(menu, MF_STRING, MENU_ID_SHOW, open_label.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
@@ -479,14 +510,26 @@ mod win32 {
             WM_QUERYENDSESSION => 1,
             WM_ENDSESSION => {
                 if wparam != 0 {
-                    TRAY_STATE.with(|cell| {
-                        if let Some(state) = cell.borrow_mut().as_mut() {
-                            emit_exit_app(
-                                state,
-                                "Chiusura sessione Windows (WM_ENDSESSION): rilascio controllo a G HUB",
-                            );
-                        }
+                    let flag: Option<Arc<AtomicBool>> = TRAY_STATE.with(|cell| {
+                        let mut borrow = cell.borrow_mut();
+                        let state = borrow.as_mut()?;
+                        emit_exit_app(
+                            state,
+                            "Chiusura sessione Windows (WM_ENDSESSION): rilascio controllo a G HUB",
+                        );
+                        let done = state
+                            .shutdown_complete
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone();
+                        done
                     });
+                    if let Some(done) = flag {
+                        let deadline = std::time::Instant::now() + Duration::from_millis(2500);
+                        while !done.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                    }
                 }
                 0
             }
@@ -510,7 +553,27 @@ mod win32 {
                 PostQuitMessage(0);
                 0
             }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            other => {
+                let readded = TRAY_STATE.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().as_mut() {
+                        if state.taskbar_created_msg != 0 && other == state.taskbar_created_msg {
+                            let ok = Shell_NotifyIconW(NIM_ADD, &mut state.nid) != 0;
+                            state.icon_added = ok;
+                            crate::logger::info(
+                                "tray",
+                                &format!("TaskbarCreated ricevuto: icona tray ri-registrata (ok={ok})"),
+                            );
+                            return true;
+                        }
+                    }
+                    false
+                });
+                if readded {
+                    0
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
         }
     }
 
@@ -521,11 +584,28 @@ mod win32 {
         hwnd: Arc<AtomicUsize>,
         active: Arc<AtomicBool>,
         exit_requested: Arc<AtomicBool>,
+        shutdown_complete: Arc<Mutex<Option<Arc<AtomicBool>>>>,
         thread: Option<JoinHandle<()>>,
     }
 
     impl TrayService {
         pub fn start() -> Self {
+            Self::start_inner(None)
+        }
+
+        pub fn start_with_shutdown_flag(shutdown_complete: Arc<AtomicBool>) -> Self {
+            Self::start_inner(Some(shutdown_complete))
+        }
+
+        pub fn set_shutdown_complete_flag(&self, flag: Arc<AtomicBool>) {
+            let mut guard = self
+                .shutdown_complete
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *guard = Some(flag);
+        }
+
+        fn start_inner(initial_shutdown_flag: Option<Arc<AtomicBool>>) -> Self {
             let (tx, rx) = mpsc::channel();
             let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
             let wake_cb = Arc::new(Mutex::new(None));
@@ -533,12 +613,14 @@ mod win32 {
             let hwnd_atomic = Arc::new(AtomicUsize::new(0));
             let active_atomic = Arc::new(AtomicBool::new(false));
             let exit_requested = Arc::new(AtomicBool::new(false));
+            let shutdown_complete = Arc::new(Mutex::new(initial_shutdown_flag));
 
             let thread_wake_cb = Arc::clone(&wake_cb);
             let thread_main_hwnd = Arc::clone(&main_hwnd);
             let thread_hwnd = Arc::clone(&hwnd_atomic);
             let thread_active = Arc::clone(&active_atomic);
             let thread_exit_requested = Arc::clone(&exit_requested);
+            let thread_shutdown_complete = Arc::clone(&shutdown_complete);
 
             let spawn_res = thread::Builder::new()
                 .name("g316x-tray".to_string())
@@ -625,12 +707,17 @@ mod win32 {
                             );
                         }
 
+                        let taskbar_created_wide = to_wide_null("TaskbarCreated");
+                        let taskbar_created_msg = RegisterWindowMessageW(taskbar_created_wide.as_ptr());
+
                         TRAY_STATE.with(|cell| {
                             *cell.borrow_mut() = Some(TrayState {
                                 tx,
                                 wake_cb: thread_wake_cb,
                                 main_hwnd: thread_main_hwnd,
                                 exit_requested: thread_exit_requested,
+                                shutdown_complete: thread_shutdown_complete,
+                                taskbar_created_msg,
                                 nid,
                                 icon_added: added,
                                 custom_icon: if is_custom { h_icon } else { ptr::null_mut() },
@@ -696,6 +783,7 @@ mod win32 {
                 hwnd: hwnd_atomic,
                 active: active_atomic,
                 exit_requested,
+                shutdown_complete,
                 thread,
             }
         }
@@ -710,6 +798,7 @@ mod win32 {
                 hwnd: Arc::new(AtomicUsize::new(0)),
                 active: Arc::new(AtomicBool::new(false)),
                 exit_requested: Arc::new(AtomicBool::new(false)),
+                shutdown_complete: Arc::new(Mutex::new(None)),
                 thread: None,
             }
         }
@@ -812,6 +901,12 @@ mod stub {
                 main_hwnd: Arc::new(AtomicIsize::new(0)),
             }
         }
+
+        pub fn start_with_shutdown_flag(_shutdown_complete: Arc<std::sync::atomic::AtomicBool>) -> Self {
+            Self::start()
+        }
+
+        pub fn set_shutdown_complete_flag(&self, _flag: Arc<std::sync::atomic::AtomicBool>) {}
 
         #[cfg(test)]
         pub(crate) fn new_detached_for_test() -> Self {

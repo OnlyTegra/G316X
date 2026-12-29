@@ -1,12 +1,15 @@
 use std::backtrace::Backtrace;
-use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const LOG_FILE_NAME: &str = "g316x_debug.log";
+const LOG_BACKUP_FILE_NAME: &str = "g316x_debug.log.1";
+const MAX_LOG_SIZE_BYTES: u64 = 2 * 1024 * 1024;
+const FLUSH_INTERVAL: Duration = Duration::from_millis(1000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogLevel {
@@ -27,9 +30,15 @@ impl LogLevel {
     }
 }
 
+struct LogSink {
+    writer: BufWriter<File>,
+    last_flush: Instant,
+    bytes_written: u64,
+}
+
 struct DiagnosticLogger {
     start: Instant,
-    file: Mutex<Option<File>>,
+    sink: Mutex<Option<LogSink>>,
     path: PathBuf,
 }
 
@@ -45,25 +54,59 @@ pub fn default_log_path() -> PathBuf {
     }
 }
 
-fn open_log_file_at(path: &Path) -> Result<File, std::io::Error> {
-    OpenOptions::new().create(true).append(true).open(path)
+fn backup_log_path(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(LOG_BACKUP_FILE_NAME),
+        _ => PathBuf::from(LOG_BACKUP_FILE_NAME),
+    }
 }
 
-fn open_best_log_file() -> (PathBuf, Option<File>) {
+fn rotate_if_needed(path: &Path) {
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.len() >= MAX_LOG_SIZE_BYTES {
+            let backup = backup_log_path(path);
+            let _ = fs::remove_file(&backup);
+            let _ = fs::rename(path, &backup);
+        }
+    }
+}
+
+fn open_log_file_at(path: &Path) -> Result<(BufWriter<File>, u64), std::io::Error> {
+    rotate_if_needed(path);
+    let file = OpenOptions::new().create(true).append(true).open(path)?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    Ok((BufWriter::new(file), len))
+}
+
+fn open_best_log_file() -> (PathBuf, Option<LogSink>) {
     let primary = default_log_path();
     match open_log_file_at(&primary) {
-        Ok(file) => (primary, Some(file)),
+        Ok((writer, bytes_written)) => (
+            primary,
+            Some(LogSink {
+                writer,
+                last_flush: Instant::now(),
+                bytes_written,
+            }),
+        ),
         Err(primary_err) => {
             let fallback = PathBuf::from(LOG_FILE_NAME);
             if fallback != primary {
                 match open_log_file_at(&fallback) {
-                    Ok(file) => {
+                    Ok((writer, bytes_written)) => {
                         eprintln!(
                             "Avviso logger: impossibile aprire '{}' ({primary_err}); uso '{}'",
                             primary.display(),
                             fallback.display()
                         );
-                        (fallback, Some(file))
+                        (
+                            fallback,
+                            Some(LogSink {
+                                writer,
+                                last_flush: Instant::now(),
+                                bytes_written,
+                            }),
+                        )
                     }
                     Err(fallback_err) => {
                         eprintln!(
@@ -112,14 +155,39 @@ pub fn format_utc_timestamp(now: SystemTime) -> String {
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
-fn write_line_and_flush(file_mutex: &Mutex<Option<File>>, line: &str) {
-    let mut guard = match file_mutex.lock() {
+fn write_line_throttled(
+    sink_mutex: &Mutex<Option<LogSink>>,
+    path: &Path,
+    line: &str,
+    force_flush: bool,
+) {
+    let mut guard = match sink_mutex.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     };
-    if let Some(file) = guard.as_mut() {
-        let _ = writeln!(file, "{line}");
-        let _ = file.flush();
+    if let Some(sink) = guard.as_mut() {
+        let added = (line.len() + 1) as u64;
+        if sink.bytes_written.saturating_add(added) >= MAX_LOG_SIZE_BYTES {
+            let _ = sink.writer.flush();
+            *guard = None;
+            rotate_if_needed(path);
+            if let Ok((writer, bytes_written)) = open_log_file_at(path) {
+                *guard = Some(LogSink {
+                    writer,
+                    last_flush: Instant::now(),
+                    bytes_written,
+                });
+            }
+        }
+    }
+    if let Some(sink) = guard.as_mut() {
+        if writeln!(sink.writer, "{line}").is_ok() {
+            sink.bytes_written = sink.bytes_written.saturating_add((line.len() + 1) as u64);
+        }
+        if force_flush || sink.last_flush.elapsed() >= FLUSH_INTERVAL {
+            let _ = sink.writer.flush();
+            sink.last_flush = Instant::now();
+        }
     }
 }
 
@@ -139,10 +207,10 @@ fn format_log_line(
 /// Initializes the global diagnostic logger (idempotent) and writes a session banner.
 pub fn init() -> PathBuf {
     let logger = LOGGER.get_or_init(|| {
-        let (path, file) = open_best_log_file();
+        let (path, sink) = open_best_log_file();
         DiagnosticLogger {
             start: Instant::now(),
-            file: Mutex::new(file),
+            sink: Mutex::new(sink),
             path,
         }
     });
@@ -153,14 +221,29 @@ pub fn init() -> PathBuf {
         "main",
         "========== NUOVA SESSIONE G316 X 98 ==========",
     );
-    write_line_and_flush(&logger.file, &banner);
+    write_line_throttled(&logger.sink, &logger.path, &banner, true);
     logger.path.clone()
+}
+
+/// Flushes any buffered log output immediately (call on shutdown).
+pub fn flush() {
+    if let Some(logger) = LOGGER.get() {
+        let mut guard = match logger.sink.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(sink) = guard.as_mut() {
+            let _ = sink.writer.flush();
+            sink.last_flush = Instant::now();
+        }
+    }
 }
 
 pub fn log(level: LogLevel, thread_tag: &str, message: &str) {
     if let Some(logger) = LOGGER.get() {
         let line = format_log_line(logger.start, level, thread_tag, message);
-        write_line_and_flush(&logger.file, &line);
+        let force_flush = matches!(level, LogLevel::Warn | LogLevel::Error);
+        write_line_throttled(&logger.sink, &logger.path, &line, force_flush);
     }
 }
 
@@ -237,12 +320,17 @@ mod tests {
         let path = std::env::temp_dir().join("g316x_logger_flush_test.log");
         let _ = fs::remove_file(&path);
 
-        let file = open_log_file_at(&path);
-        assert!(file.is_ok());
+        let opened = open_log_file_at(&path);
+        assert!(opened.is_ok());
+        let (writer, bytes_written) = opened.unwrap();
 
-        let file_mutex = Mutex::new(file.ok());
+        let sink_mutex = Mutex::new(Some(LogSink {
+            writer,
+            last_flush: Instant::now(),
+            bytes_written,
+        }));
         let line = format_log_line(Instant::now(), LogLevel::Info, "test", "riga di prova");
-        write_line_and_flush(&file_mutex, &line);
+        write_line_throttled(&sink_mutex, &path, &line, true);
 
         let content = fs::read_to_string(&path);
         let _ = fs::remove_file(&path);

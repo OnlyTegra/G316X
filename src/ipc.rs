@@ -1,5 +1,6 @@
 //! IPC bridge between the WebView frontend (HTML/CSS/JS) and the Rust backend.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -9,11 +10,16 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::autostart;
-use crate::effects::{EffectParams, RippleColorMode, StarlightLayerMode, WaveDirection};
+use crate::backend::{BackendPreference, RenderTelemetry};
+use crate::effects::{
+    AuroraPalette, BreathingBarSync, BreathingColorMode, EffectParams, HeatmapPalette,
+    RippleColorMode, ScannerMode, StarlightLayerMode, WaveDirection,
+};
 use crate::file_dialog::{self, FileDialogOutcome};
 use crate::layout::{self, KEYS, KEY_COUNT, LIGHT_BAR_COUNT, LIGHT_BAR_ZONES};
 use crate::logger;
 use crate::state::{KeyboardState, LedIndex, LedMode, RgbColor};
+use crate::tray;
 use crate::win_platform;
 
 const LOG_TAG: &str = "ipc";
@@ -49,8 +55,34 @@ pub struct LightBarLayoutDto {
 pub struct LayoutPayload {
     pub grid_width: f32,
     pub grid_height: f32,
+    pub light_bar_position: &'static str,
     pub keys: Vec<KeyLayoutDto>,
     pub light_bar: Vec<LightBarLayoutDto>,
+}
+
+/// Accepts both `[r, g, b]` arrays (preferred by UI) and `{ r, g, b }` objects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RgbColorDto(pub RgbColor);
+
+impl Serialize for RgbColorDto {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        [self.0.r, self.0.g, self.0.b].serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RgbColorDto {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Arr([u8; 3]),
+            Obj { r: u8, g: u8, b: u8 },
+        }
+        match Repr::deserialize(deserializer)? {
+            Repr::Arr([r, g, b]) => Ok(Self(RgbColor::new(r, g, b))),
+            Repr::Obj { r, g, b } => Ok(Self(RgbColor::new(r, g, b))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +93,10 @@ pub enum LedModeDto {
     RainbowFull,
     Starlight,
     ReactiveRipple,
+    Breathing,
+    Aurora,
+    Heatmap,
+    Scanner,
 }
 
 impl From<LedMode> for LedModeDto {
@@ -71,6 +107,10 @@ impl From<LedMode> for LedModeDto {
             LedMode::RainbowFull => Self::RainbowFull,
             LedMode::Starlight => Self::Starlight,
             LedMode::ReactiveRipple => Self::ReactiveRipple,
+            LedMode::Breathing => Self::Breathing,
+            LedMode::Aurora => Self::Aurora,
+            LedMode::Heatmap => Self::Heatmap,
+            LedMode::Scanner => Self::Scanner,
         }
     }
 }
@@ -83,6 +123,10 @@ impl From<LedModeDto> for LedMode {
             LedModeDto::RainbowFull => Self::RainbowFull,
             LedModeDto::Starlight => Self::Starlight,
             LedModeDto::ReactiveRipple => Self::ReactiveRipple,
+            LedModeDto::Breathing => Self::Breathing,
+            LedModeDto::Aurora => Self::Aurora,
+            LedModeDto::Heatmap => Self::Heatmap,
+            LedModeDto::Scanner => Self::Scanner,
         }
     }
 }
@@ -90,35 +134,83 @@ impl From<LedModeDto> for LedMode {
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EffectParamsDto {
+    pub brightness: u8,
+    pub gamma_correction: bool,
     pub direction: WaveDirection,
     pub wave_width: f32,
     pub starlight_bg_mode: StarlightLayerMode,
-    pub starlight_bg_color: RgbColor,
+    pub starlight_bg_color: RgbColorDto,
     pub starlight_star_mode: StarlightLayerMode,
-    pub starlight_star_color: RgbColor,
+    pub starlight_star_color: RgbColorDto,
     pub starlight_count: u8,
     pub starlight_fade_ms: u16,
     pub ripple_color_mode: RippleColorMode,
-    pub ripple_color: RgbColor,
+    pub ripple_color: RgbColorDto,
+    pub ripple_bg_color: RgbColorDto,
     pub ripple_fade_ms: u16,
     pub ripple_speed: f32,
+    pub breathing_color_mode: BreathingColorMode,
+    pub breathing_color_a: RgbColorDto,
+    pub breathing_color_b: RgbColorDto,
+    pub breathing_speed: f32,
+    pub breathing_bar_sync: BreathingBarSync,
+    pub aurora_palette: AuroraPalette,
+    pub aurora_color_a: RgbColorDto,
+    pub aurora_color_b: RgbColorDto,
+    pub aurora_color_c: RgbColorDto,
+    pub aurora_speed: f32,
+    pub aurora_scale: f32,
+    pub heatmap_palette: HeatmapPalette,
+    pub heatmap_cold_color: RgbColorDto,
+    pub heatmap_hot_color: RgbColorDto,
+    pub heatmap_decay_secs: f32,
+    pub heatmap_spread: f32,
+    pub scanner_mode: ScannerMode,
+    pub scanner_color: RgbColorDto,
+    pub scanner_bg_color: RgbColorDto,
+    pub scanner_speed: f32,
+    pub scanner_width: f32,
 }
 
 impl From<EffectParams> for EffectParamsDto {
     fn from(p: EffectParams) -> Self {
         Self {
+            brightness: p.brightness,
+            gamma_correction: p.gamma_correction,
             direction: p.direction,
             wave_width: p.wave_width,
             starlight_bg_mode: p.starlight_bg_mode,
-            starlight_bg_color: p.starlight_bg_color,
+            starlight_bg_color: RgbColorDto(p.starlight_bg_color),
             starlight_star_mode: p.starlight_star_mode,
-            starlight_star_color: p.starlight_star_color,
+            starlight_star_color: RgbColorDto(p.starlight_star_color),
             starlight_count: p.starlight_count,
             starlight_fade_ms: p.starlight_fade_ms,
             ripple_color_mode: p.ripple_color_mode,
-            ripple_color: p.ripple_color,
+            ripple_color: RgbColorDto(p.ripple_color),
+            ripple_bg_color: RgbColorDto(p.ripple_bg_color),
             ripple_fade_ms: p.ripple_fade_ms,
             ripple_speed: p.ripple_speed,
+            breathing_color_mode: p.breathing_color_mode,
+            breathing_color_a: RgbColorDto(p.breathing_color_a),
+            breathing_color_b: RgbColorDto(p.breathing_color_b),
+            breathing_speed: p.breathing_speed,
+            breathing_bar_sync: p.breathing_bar_sync,
+            aurora_palette: p.aurora_palette,
+            aurora_color_a: RgbColorDto(p.aurora_color_a),
+            aurora_color_b: RgbColorDto(p.aurora_color_b),
+            aurora_color_c: RgbColorDto(p.aurora_color_c),
+            aurora_speed: p.aurora_speed,
+            aurora_scale: p.aurora_scale,
+            heatmap_palette: p.heatmap_palette,
+            heatmap_cold_color: RgbColorDto(p.heatmap_cold_color),
+            heatmap_hot_color: RgbColorDto(p.heatmap_hot_color),
+            heatmap_decay_secs: p.heatmap_decay_secs,
+            heatmap_spread: p.heatmap_spread,
+            scanner_mode: p.scanner_mode,
+            scanner_color: RgbColorDto(p.scanner_color),
+            scanner_bg_color: RgbColorDto(p.scanner_bg_color),
+            scanner_speed: p.scanner_speed,
+            scanner_width: p.scanner_width,
         }
     }
 }
@@ -126,23 +218,54 @@ impl From<EffectParams> for EffectParamsDto {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EffectParamsPatchDto {
+    pub brightness: Option<u8>,
+    pub gamma_correction: Option<bool>,
     pub direction: Option<WaveDirection>,
     pub wave_width: Option<f32>,
     pub starlight_bg_mode: Option<StarlightLayerMode>,
-    pub starlight_bg_color: Option<RgbColor>,
+    pub starlight_bg_color: Option<RgbColorDto>,
     pub starlight_star_mode: Option<StarlightLayerMode>,
-    pub starlight_star_color: Option<RgbColor>,
+    pub starlight_star_color: Option<RgbColorDto>,
     pub starlight_count: Option<u8>,
     pub starlight_fade_ms: Option<u16>,
     pub ripple_color_mode: Option<RippleColorMode>,
-    pub ripple_color: Option<RgbColor>,
+    pub ripple_color: Option<RgbColorDto>,
+    pub ripple_bg_color: Option<RgbColorDto>,
     pub ripple_fade_ms: Option<u16>,
     pub ripple_speed: Option<f32>,
+    pub breathing_color_mode: Option<BreathingColorMode>,
+    pub breathing_color_a: Option<RgbColorDto>,
+    pub breathing_color_b: Option<RgbColorDto>,
+    pub breathing_speed: Option<f32>,
+    pub breathing_bar_sync: Option<BreathingBarSync>,
+    pub aurora_palette: Option<AuroraPalette>,
+    pub aurora_color_a: Option<RgbColorDto>,
+    pub aurora_color_b: Option<RgbColorDto>,
+    pub aurora_color_c: Option<RgbColorDto>,
+    pub aurora_speed: Option<f32>,
+    pub aurora_scale: Option<f32>,
+    pub heatmap_palette: Option<HeatmapPalette>,
+    pub heatmap_cold_color: Option<RgbColorDto>,
+    pub heatmap_hot_color: Option<RgbColorDto>,
+    pub heatmap_decay_secs: Option<f32>,
+    pub heatmap_spread: Option<f32>,
+    pub scanner_mode: Option<ScannerMode>,
+    pub scanner_color: Option<RgbColorDto>,
+    pub scanner_bg_color: Option<RgbColorDto>,
+    pub scanner_speed: Option<f32>,
+    pub scanner_width: Option<f32>,
 }
 
 impl EffectParamsPatchDto {
     fn apply_to(&self, params: &mut EffectParams) -> bool {
         let mut discrete_change = false;
+        if let Some(b) = self.brightness {
+            params.brightness = b;
+        }
+        if let Some(g) = self.gamma_correction {
+            params.gamma_correction = g;
+            discrete_change = true;
+        }
         if let Some(d) = self.direction {
             params.direction = d;
             discrete_change = true;
@@ -155,14 +278,14 @@ impl EffectParamsPatchDto {
             discrete_change = true;
         }
         if let Some(c) = self.starlight_bg_color {
-            params.starlight_bg_color = c;
+            params.starlight_bg_color = c.0;
         }
         if let Some(m) = self.starlight_star_mode {
             params.starlight_star_mode = m;
             discrete_change = true;
         }
         if let Some(c) = self.starlight_star_color {
-            params.starlight_star_color = c;
+            params.starlight_star_color = c.0;
         }
         if let Some(n) = self.starlight_count {
             params.starlight_count = n;
@@ -175,7 +298,10 @@ impl EffectParamsPatchDto {
             discrete_change = true;
         }
         if let Some(c) = self.ripple_color {
-            params.ripple_color = c;
+            params.ripple_color = c.0;
+        }
+        if let Some(c) = self.ripple_bg_color {
+            params.ripple_bg_color = c.0;
         }
         if let Some(ms) = self.ripple_fade_ms {
             params.ripple_fade_ms = ms;
@@ -183,17 +309,87 @@ impl EffectParamsPatchDto {
         if let Some(sp) = self.ripple_speed {
             params.ripple_speed = sp;
         }
+        if let Some(m) = self.breathing_color_mode {
+            params.breathing_color_mode = m;
+            discrete_change = true;
+        }
+        if let Some(c) = self.breathing_color_a {
+            params.breathing_color_a = c.0;
+        }
+        if let Some(c) = self.breathing_color_b {
+            params.breathing_color_b = c.0;
+        }
+        if let Some(sp) = self.breathing_speed {
+            params.breathing_speed = sp;
+        }
+        if let Some(s) = self.breathing_bar_sync {
+            params.breathing_bar_sync = s;
+            discrete_change = true;
+        }
+        if let Some(p) = self.aurora_palette {
+            params.aurora_palette = p;
+            discrete_change = true;
+        }
+        if let Some(c) = self.aurora_color_a {
+            params.aurora_color_a = c.0;
+        }
+        if let Some(c) = self.aurora_color_b {
+            params.aurora_color_b = c.0;
+        }
+        if let Some(c) = self.aurora_color_c {
+            params.aurora_color_c = c.0;
+        }
+        if let Some(sp) = self.aurora_speed {
+            params.aurora_speed = sp;
+        }
+        if let Some(sc) = self.aurora_scale {
+            params.aurora_scale = sc;
+        }
+        if let Some(p) = self.heatmap_palette {
+            params.heatmap_palette = p;
+            discrete_change = true;
+        }
+        if let Some(c) = self.heatmap_cold_color {
+            params.heatmap_cold_color = c.0;
+        }
+        if let Some(c) = self.heatmap_hot_color {
+            params.heatmap_hot_color = c.0;
+        }
+        if let Some(d) = self.heatmap_decay_secs {
+            params.heatmap_decay_secs = d;
+        }
+        if let Some(sp) = self.heatmap_spread {
+            params.heatmap_spread = sp;
+        }
+        if let Some(m) = self.scanner_mode {
+            params.scanner_mode = m;
+            discrete_change = true;
+        }
+        if let Some(c) = self.scanner_color {
+            params.scanner_color = c.0;
+        }
+        if let Some(c) = self.scanner_bg_color {
+            params.scanner_bg_color = c.0;
+        }
+        if let Some(sp) = self.scanner_speed {
+            params.scanner_speed = sp;
+        }
+        if let Some(w) = self.scanner_width {
+            params.scanner_width = w;
+        }
         discrete_change
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModeCountsDto {
     pub key_static: usize,
     pub key_rainbow: usize,
     pub bar_static: usize,
     pub bar_rainbow: usize,
+    pub key_by_mode: BTreeMap<&'static str, usize>,
+    pub bar_by_mode: BTreeMap<&'static str, usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -206,6 +402,23 @@ pub struct ConnectionDto {
     pub frames_sent: u64,
     pub is_afk: bool,
     pub idle_secs: u64,
+    pub backend_mode: &'static str,
+    pub backend_preference: BackendPreference,
+    pub lightbar_supported: bool,
+    pub lamparray_unavailable: bool,
+    pub actual_fps: f32,
+    pub target_fps: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FramePayload<'a> {
+    pub seq: u64,
+    pub fps: f32,
+    pub frames_sent: u64,
+    pub is_afk: bool,
+    pub keys: &'a [u32],
+    pub bar: &'a [u32],
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -286,10 +499,24 @@ impl From<LedTargetDto> for LedIndex {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ActiveTab {
+    Dashboard,
+    Lights,
+    Settings,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum IpcCommand {
     Ready,
+    SetActiveTab {
+        tab: ActiveTab,
+    },
+    SetBackendPreference {
+        preference: BackendPreference,
+    },
     SetLanguage {
         language: String,
     },
@@ -344,10 +571,12 @@ pub enum IpcSideEffect {
     PushLayout,
     MinimizeToTray,
     ExitApp,
+    SwitchBackend(BackendPreference),
 }
 
 pub struct IpcController {
     state: Arc<Mutex<KeyboardState>>,
+    telemetry: Arc<RenderTelemetry>,
     config_path: PathBuf,
     auto_save_path: PathBuf,
     dirty_since: Option<Instant>,
@@ -359,17 +588,23 @@ pub struct IpcController {
     next_notice_id: u64,
     autostart_enabled: bool,
     autostart_error: Option<String>,
+    active_tab: ActiveTab,
+    prev_ui_keys: [u32; KEY_COUNT],
+    prev_ui_bar: [u32; LIGHT_BAR_COUNT],
+    frame_seq: u64,
 }
 
 impl IpcController {
     pub fn new(
         state: Arc<Mutex<KeyboardState>>,
+        telemetry: Arc<RenderTelemetry>,
         config_path: PathBuf,
         startup_notice: Option<String>,
         wake_fn: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         Self::create(
             state,
+            telemetry,
             config_path,
             KeyboardState::default_config_path(),
             startup_notice,
@@ -385,11 +620,19 @@ impl IpcController {
         startup_notice: Option<String>,
         wake_fn: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
-        Self::create(state, config_path, auto_save_path, startup_notice, wake_fn)
+        Self::create(
+            state,
+            Arc::new(RenderTelemetry::new(60)),
+            config_path,
+            auto_save_path,
+            startup_notice,
+            wake_fn,
+        )
     }
 
     fn create(
         state: Arc<Mutex<KeyboardState>>,
+        telemetry: Arc<RenderTelemetry>,
         config_path: PathBuf,
         auto_save_path: PathBuf,
         startup_notice: Option<String>,
@@ -412,6 +655,7 @@ impl IpcController {
 
         let mut controller = Self {
             state,
+            telemetry,
             config_path,
             auto_save_path,
             dirty_since: None,
@@ -423,6 +667,10 @@ impl IpcController {
             next_notice_id: 1,
             autostart_enabled,
             autostart_error,
+            active_tab: ActiveTab::Dashboard,
+            prev_ui_keys: [u32::MAX; KEY_COUNT],
+            prev_ui_bar: [u32::MAX; LIGHT_BAR_COUNT],
+            frame_seq: 0,
         };
 
         if let Some(msg) = startup_notice {
@@ -430,6 +678,34 @@ impl IpcController {
         }
 
         controller
+    }
+
+    pub fn needs_live_frames(&self) -> bool {
+        !matches!(self.active_tab, ActiveTab::Settings)
+    }
+
+    pub fn build_frame_json_if_changed(&mut self, force: bool) -> Option<String> {
+        if !force && !self.needs_live_frames() {
+            return None;
+        }
+        let (changed, is_afk) = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let changed = guard.fill_packed_ui_frame(&mut self.prev_ui_keys, &mut self.prev_ui_bar);
+            (changed, guard.connection().is_afk)
+        };
+        if !force && !changed {
+            return None;
+        }
+        self.frame_seq = self.frame_seq.saturating_add(1);
+        let payload = FramePayload {
+            seq: self.frame_seq,
+            fps: self.telemetry.actual_fps(),
+            frames_sent: self.telemetry.frames_sent(),
+            is_afk,
+            keys: &self.prev_ui_keys,
+            bar: &self.prev_ui_bar,
+        };
+        serde_json::to_string(&payload).ok()
     }
 
     pub fn build_layout_json() -> String {
@@ -457,6 +733,7 @@ impl IpcController {
         let payload = LayoutPayload {
             grid_width: layout::UI_GRID_WIDTH,
             grid_height: layout::UI_GRID_HEIGHT,
+            light_bar_position: "top",
             keys,
             light_bar,
         };
@@ -502,18 +779,31 @@ impl IpcController {
                 })
                 .collect();
 
-            let (key_updates, bar_updates) = guard.build_frame_snapshot();
-            let key_colors: Vec<[u8; 3]> =
-                key_updates.into_iter().map(|u| [u.r, u.g, u.b]).collect();
-            let bar_colors: Vec<[u8; 3]> =
-                bar_updates.into_iter().map(|u| [u.r, u.g, u.b]).collect();
+            let (key_updates, bar_updates) = {
+                let mut ku = Vec::with_capacity(KEY_COUNT);
+                let mut bu = Vec::with_capacity(LIGHT_BAR_COUNT);
+                for idx in 0..KEY_COUNT {
+                    let c = guard.resolve_color(LedIndex::Key(idx));
+                    ku.push([c.r, c.g, c.b]);
+                }
+                for idx in 0..LIGHT_BAR_COUNT {
+                    let c = guard.resolve_color(LedIndex::LightBar(idx));
+                    bu.push([c.r, c.g, c.b]);
+                }
+                (ku, bu)
+            };
+            let key_colors = key_updates;
+            let bar_colors = bar_updates;
 
             let raw_counts = guard.mode_counts();
+            let (key_by_mode, bar_by_mode) = guard.mode_counts_by_key();
             let counts = ModeCountsDto {
                 key_static: raw_counts.key_static,
                 key_rainbow: raw_counts.key_rainbow,
                 bar_static: raw_counts.bar_static,
                 bar_rainbow: raw_counts.bar_rainbow,
+                key_by_mode,
+                bar_by_mode,
             };
 
             let conn = guard.connection();
@@ -522,9 +812,15 @@ impl IpcController {
                 status_message: conn.status_message.clone(),
                 last_error: conn.last_error.clone(),
                 conflict_warning: conn.conflict_warning.clone(),
-                frames_sent: conn.frames_sent,
+                frames_sent: self.telemetry.frames_sent(),
                 is_afk: conn.is_afk,
                 idle_secs: conn.idle_secs,
+                backend_mode: conn.backend_kind.as_str(),
+                backend_preference: guard.backend_preference(),
+                lightbar_supported: conn.backend_kind.lightbar_supported(),
+                lamparray_unavailable: conn.lamparray_unavailable,
+                actual_fps: self.telemetry.actual_fps(),
+                target_fps: self.telemetry.target_fps(),
             };
 
             (
@@ -600,11 +896,31 @@ impl IpcController {
                 logger::info(LOG_TAG, "Frontend pronto (ready): invio layout e stato.");
                 IpcSideEffect::PushLayout
             }
-            IpcCommand::SetLanguage { language } => {
+            IpcCommand::SetActiveTab { tab } => {
+                self.active_tab = tab;
+                self.prev_ui_keys = [u32::MAX; KEY_COUNT];
+                self.prev_ui_bar = [u32::MAX; LIGHT_BAR_COUNT];
+                IpcSideEffect::None
+            }
+            IpcCommand::SetBackendPreference { preference } => {
+                logger::info(
+                    LOG_TAG,
+                    &format!("Richiesta cambio backend RGB: {preference:?}"),
+                );
                 {
+                    let mut guard = self.lock_state("set_backend_preference");
+                    guard.set_backend_preference(preference);
+                }
+                self.save_auto_config_now();
+                IpcSideEffect::SwitchBackend(preference)
+            }
+            IpcCommand::SetLanguage { language } => {
+                let normalized = {
                     let mut guard = self.lock_state("set_language");
                     guard.set_language(&language);
-                }
+                    guard.language().to_string()
+                };
+                tray::set_tray_language(&normalized);
                 self.save_auto_config_now();
                 IpcSideEffect::None
             }
@@ -784,13 +1100,14 @@ impl IpcController {
 
     fn save_auto_config_now(&mut self) {
         let path = self.auto_save_path.clone();
-        let (rev, res) = {
+        let (rev, json_res) = {
             let guard = self.lock_state("auto_save");
             let rev = guard.config_revision();
-            let res = guard.save_to_file(&path);
-            (rev, res)
+            let json_res = guard.to_json_pretty();
+            (rev, json_res)
         };
-        match res {
+        let write_res = json_res.and_then(|json| win_platform::write_file_atomic(&path, json.as_bytes()));
+        match write_res {
             Ok(()) => {
                 self.last_saved_revision = rev;
                 self.dirty_since = None;
@@ -886,21 +1203,7 @@ impl IpcController {
         };
 
         let path = self.config_path.clone();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                if let Err(err) = fs::create_dir_all(parent) {
-                    let msg = format!(
-                        "Impossibile creare la cartella '{}': {err}",
-                        parent.display()
-                    );
-                    logger::error(LOG_TAG, &msg);
-                    self.record_config_error(msg);
-                    return;
-                }
-            }
-        }
-
-        match fs::write(&path, json_content.as_bytes()) {
+        match win_platform::write_file_atomic(&path, json_content.as_bytes()) {
             Ok(()) => {
                 logger::info(
                     LOG_TAG,

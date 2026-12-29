@@ -3,38 +3,18 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Logitech G316 X 98 v0.2.0</title>
+  <title>Logitech G316 X 98 v0.3.0</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
   <div class="app-shell">
-    <header class="app-header">
-      <div class="brand">
-        <div class="brand-emblem" aria-hidden="true">
-          <svg viewBox="0 0 28 28" width="22" height="22" fill="none">
-            <rect x="2" y="5.5" width="24" height="14" rx="3" stroke="#e2e8f0" stroke-width="1.65" />
-            <rect x="5" y="8.8" width="3.2" height="2.4" rx="0.6" fill="#94a3b8" />
-            <rect x="9.6" y="8.8" width="3.2" height="2.4" rx="0.6" fill="#94a3b8" />
-            <rect x="14.2" y="8.8" width="3.2" height="2.4" rx="0.6" fill="#94a3b8" />
-            <rect x="18.8" y="8.8" width="4.2" height="2.4" rx="0.6" fill="#00b8f0" />
-            <rect x="5" y="13.4" width="3.2" height="2.4" rx="0.6" fill="#94a3b8" />
-            <rect x="9.6" y="13.4" width="9.2" height="2.4" rx="0.6" fill="#00b8f0" />
-            <rect x="20.2" y="13.4" width="2.8" height="2.4" rx="0.6" fill="#94a3b8" />
-            <rect x="4.5" y="22" width="19" height="2" rx="1" fill="#00b8f0" />
-          </svg>
-        </div>
-        <div class="brand-text">
-          <div class="brand-heading-row">
-            <h1 class="brand-title">Logitech G316 X 98</h1>
-            <span id="hdr-version-tag" class="brand-tag">v0.2.0</span>
-          </div>
-          <p class="brand-subtitle" data-i18n="app.subtitle">Per-key RGB &amp; LED Bar control</p>
-        </div>
-      </div>
+    <!-- Slim 42px Native Topbar -->
+    <header class="app-topbar">
+      <h1 class="sr-only" data-i18n="app.title">Logitech G316 X 98</h1>
 
-      <nav class="nav-tabs" role="tablist" aria-label="Main navigation" data-i18n-aria-label="nav.aria">
-        <button type="button" role="tab" aria-selected="true" aria-controls="tab-dashboard" class="nav-tab active" data-tab="dashboard">
-          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <nav class="nav-segmented" role="tablist" aria-label="Main navigation" data-i18n-aria-label="nav.aria">
+        <button type="button" role="tab" id="nav-tab-dashboard" aria-selected="true" aria-controls="tab-dashboard" tabindex="0" class="nav-tab active" data-tab="dashboard">
+          <svg class="icon icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="2" y="2" width="5" height="5" rx="1" />
             <rect x="9" y="2" width="5" height="3.5" rx="1" />
             <rect x="9" y="7.5" width="5" height="6.5" rx="1" />
@@ -42,108 +22,128 @@
           </svg>
           <span data-i18n="nav.dashboard">Dashboard</span>
         </button>
-        <button type="button" role="tab" aria-selected="false" aria-controls="tab-lights" class="nav-tab" data-tab="lights">
-          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <button type="button" role="tab" id="nav-tab-lights" aria-selected="false" aria-controls="tab-lights" tabindex="-1" class="nav-tab" data-tab="lights">
+          <svg class="icon icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="1.5" y="4" width="13" height="8" rx="1.5" />
             <path d="M4 7h1M7.5 7h1M11 7h1M4.5 9.5h7" />
           </svg>
           <span data-i18n="nav.lights">Lights</span>
         </button>
-        <button type="button" role="tab" aria-selected="false" aria-controls="tab-settings" class="nav-tab" data-tab="settings">
-          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <button type="button" role="tab" id="nav-tab-settings" aria-selected="false" aria-controls="tab-settings" tabindex="-1" class="nav-tab" data-tab="settings">
+          <svg class="icon icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <line x1="2.5" y1="4.5" x2="13.5" y2="4.5" />
-            <circle cx="6" cy="4.5" r="1.5" fill="currentColor" stroke="none" />
+            <circle cx="6" cy="4.5" r="1.4" fill="currentColor" stroke="none" />
             <line x1="2.5" y1="8" x2="13.5" y2="8" />
-            <circle cx="10.5" cy="8" r="1.5" fill="currentColor" stroke="none" />
+            <circle cx="10.5" cy="8" r="1.4" fill="currentColor" stroke="none" />
             <line x1="2.5" y1="11.5" x2="13.5" y2="11.5" />
-            <circle cx="5" cy="11.5" r="1.5" fill="currentColor" stroke="none" />
+            <circle cx="5" cy="11.5" r="1.4" fill="currentColor" stroke="none" />
           </svg>
           <span data-i18n="nav.settings">Settings</span>
         </button>
       </nav>
 
-      <div class="header-right">
-        <div class="header-pills">
-          <span id="hdr-conn-pill" class="status-pill status-pill-warn" title="HID++ connection status" data-i18n-title="header.connTitle">
-            <span class="status-dot" aria-hidden="true"></span>
-            <span class="pill-label" data-i18n="header.connWaiting">Waiting…</span>
-          </span>
-          <span id="hdr-afk-pill" class="status-pill status-pill-active" title="System activity status" data-i18n-title="header.afkTitle">
-            <span class="status-dot" aria-hidden="true"></span>
-            <span class="pill-label" data-i18n="header.afkActive">ACTIVE</span>
-          </span>
+      <div class="topbar-controls">
+        <div class="brightness-control">
+          <label for="global-brightness" class="brightness-label">
+            <svg class="icon icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true">
+              <circle cx="8" cy="8" r="2.75" />
+              <path d="M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1" />
+            </svg>
+            <span class="sr-only" data-i18n="header.brightnessLabel">Brightness</span>
+          </label>
+          <input type="range" id="global-brightness" class="range-slider brightness-slider" min="5" max="100" step="1" value="100" aria-label="Global LED brightness" data-i18n-aria-label="header.brightnessAria" />
+          <span id="global-brightness-val" class="brightness-value tabular-nums">100%</span>
         </div>
 
-        <div class="header-actions">
-          <div class="lang-picker" title="Language" data-i18n-title="header.languageAria">
-            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="8" cy="8" r="6" />
-              <ellipse cx="8" cy="8" rx="2.7" ry="6" />
-              <line x1="2.2" y1="8" x2="13.8" y2="8" />
-            </svg>
-            <select id="lang-select" class="lang-select" aria-label="Language" data-i18n-aria-label="header.languageAria">
-              <option value="en">EN</option>
-              <option value="it">IT</option>
-              <option value="es">ES</option>
-              <option value="fr">FR</option>
-              <option value="de">DE</option>
-            </select>
-          </div>
-          <button type="button" id="btn-shortcuts" class="btn btn-ghost btn-icon-only" title="Shortcuts &amp; help (?)" data-i18n-title="header.shortcutsTitle" aria-label="Keyboard shortcuts" data-i18n-aria-label="header.shortcutsAria">
-            <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="8" cy="8" r="6" />
-              <path d="M6.4 6.2a1.7 1.7 0 0 1 3.3.5c0 1.1-1.7 1.4-1.7 2.5" />
-              <circle cx="8" cy="11.5" r="0.55" fill="currentColor" stroke="none" />
-            </svg>
-          </button>
-          <button type="button" id="btn-minimize" class="btn btn-ghost btn-sm" title="Minimize to system tray" data-i18n-title="header.minimizeTitle">
-            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M3 12.5h10" />
-              <path d="M8 3.5v6.5" />
-              <path d="M5.2 7.2 8 10l2.8-2.8" />
-            </svg>
-            <span data-i18n="header.minimize">Minimize</span>
-          </button>
-          <button type="button" id="btn-exit" class="btn btn-danger-ghost btn-sm" title="Close application" data-i18n-title="header.exitTitle">
-            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M8 2.2v5.3" />
-              <path d="M4.6 4.1a5.2 5.2 0 1 0 6.8 0" />
-            </svg>
-            <span data-i18n="header.exit">Exit</span>
-          </button>
+        <span class="topbar-divider" aria-hidden="true"></span>
+
+        <div class="lang-picker">
+          <label for="lang-select" class="sr-only" data-i18n="header.languageAria">Language</label>
+          <select id="lang-select" class="lang-select" aria-label="Language" data-i18n-aria-label="header.languageAria">
+            <option value="en">EN</option>
+            <option value="it">IT</option>
+            <option value="es">ES</option>
+            <option value="fr">FR</option>
+            <option value="de">DE</option>
+          </select>
         </div>
+
+        <button type="button" id="btn-shortcuts" class="icon-btn" title="Shortcuts &amp; App Menu (?)" data-i18n-title="header.shortcutsTitle" aria-label="Keyboard shortcuts and app menu" data-i18n-aria-label="header.shortcutsAria">
+          <svg class="icon icon-md" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="8" cy="8" r="6" />
+            <path d="M6.4 6.2a1.7 1.7 0 0 1 3.3.5c0 1.1-1.7 1.4-1.7 2.5" />
+            <circle cx="8" cy="11.5" r="0.6" fill="currentColor" stroke="none" />
+          </svg>
+        </button>
+
+        <button type="button" id="btn-minimize" class="icon-btn" title="Minimize to system tray" data-i18n-title="header.minimizeTitle" aria-label="Minimize to system tray" data-i18n-aria-label="header.minimizeAria">
+          <svg class="icon icon-md" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 12.5h10" />
+            <path d="M8 3v6.8" />
+            <path d="M5.2 7 8 9.8 10.8 7" />
+          </svg>
+        </button>
       </div>
     </header>
 
-    <main class="content">
-      <section id="tab-dashboard" class="tab-pane active" role="tabpanel" aria-label="Dashboard" data-i18n-aria-label="nav.dashboard"></section>
-      <section id="tab-lights" class="tab-pane" role="tabpanel" aria-label="Lights" data-i18n-aria-label="nav.lights"></section>
-      <section id="tab-settings" class="tab-pane" role="tabpanel" aria-label="Settings" data-i18n-aria-label="nav.settings"></section>
+    <!-- Main View Content -->
+    <main class="app-main">
+      <section id="tab-dashboard" class="tab-pane active" role="tabpanel" aria-labelledby="nav-tab-dashboard"></section>
+      <section id="tab-lights" class="tab-pane" role="tabpanel" aria-labelledby="nav-tab-lights"></section>
+      <section id="tab-settings" class="tab-pane" role="tabpanel" aria-labelledby="nav-tab-settings"></section>
     </main>
+
+    <!-- Slim 28px Bottom Hardware Status Bar -->
+    <footer class="app-statusbar" role="status" aria-live="polite">
+      <div class="statusbar-left">
+        <span class="statusbar-conn">
+          <span id="sb-conn-dot" class="status-dot status-dot-warn" aria-hidden="true"></span>
+          <span id="sb-conn-text" class="statusbar-text" data-i18n="status.waiting">Waiting…</span>
+        </span>
+        <span id="sb-backend-badge" class="hw-badge">SDK</span>
+        <span class="statusbar-sep" aria-hidden="true"></span>
+        <span id="sb-fps" class="statusbar-metric tabular-nums">— FPS</span>
+        <span class="statusbar-sep" aria-hidden="true"></span>
+        <span id="sb-afk" class="statusbar-metric" data-i18n="status.active">Active</span>
+      </div>
+
+      <div class="statusbar-right">
+        <button type="button" id="sb-btn-save" class="statusbar-btn" title="Save profile (.json)" data-i18n-title="status.saveTitle">
+          <svg class="icon icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 2.5h8l2.5 2.5v8a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9.5a1 1 0 0 1 1-1z" />
+            <path d="M5.5 2.5v3.5h4.5V2.5M5 13.5V9.5h6v4" />
+          </svg>
+          <span data-i18n="status.save">Save</span>
+        </button>
+        <button type="button" id="sb-btn-load" class="statusbar-btn" title="Load profile (.json)" data-i18n-title="status.loadTitle">
+          <svg class="icon icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8 10.5v-7M5.2 6.3 8 3.5l2.8 2.8" />
+            <path d="M2.5 11.5v1a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1" />
+          </svg>
+          <span data-i18n="status.load">Load</span>
+        </button>
+      </div>
+    </footer>
   </div>
 
+  <!-- Toast Notification -->
   <div id="toast-banner" class="toast-banner hidden" role="status" aria-live="polite" title="Click to dismiss" data-i18n-title="toast.title">
     <span id="toast-icon" class="toast-icon" aria-hidden="true"></span>
     <span id="toast-text" class="toast-text"></span>
     <button type="button" class="toast-close-btn" aria-label="Dismiss notification" data-i18n-aria-label="toast.closeAria">
-      <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+      <svg class="icon icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true">
         <path d="M4 4l8 8M12 4l-8 8" />
       </svg>
     </button>
   </div>
 
+  <!-- Shortcuts & App Menu Dialog -->
   <dialog id="dialog-shortcuts" class="app-dialog" closedby="any" aria-labelledby="dialog-shortcuts-title">
     <div class="dialog-header">
-      <div class="dialog-title-wrap">
-        <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect x="1.5" y="3.5" width="13" height="9" rx="1.6" />
-          <path d="M4 6.5h1M7.5 6.5h1M11 6.5h1M4.5 9.5h7" />
-        </svg>
-        <h1 id="dialog-shortcuts-title" class="dialog-title" data-i18n="shortcuts.title">Shortcuts &amp; controls</h1>
-      </div>
+      <h2 id="dialog-shortcuts-title" class="dialog-title" data-i18n="shortcuts.title">Shortcuts &amp; Controls</h2>
       <form method="dialog">
-        <button type="submit" class="btn btn-ghost btn-icon-only" value="close" aria-label="Close dialog" data-i18n-aria-label="shortcuts.closeAria">
-          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+        <button type="submit" class="icon-btn" value="close" aria-label="Close dialog" data-i18n-aria-label="shortcuts.closeAria">
+          <svg class="icon icon-md" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true">
             <path d="M4 4l8 8M12 4l-8 8" />
           </svg>
         </button>
@@ -151,58 +151,59 @@
     </div>
 
     <div class="dialog-body">
-      <div class="shortcuts-grid">
-        <div class="shortcut-item">
+      <div class="shortcuts-list">
+        <div class="shortcut-row">
           <span class="shortcut-keys"><kbd>Ctrl</kbd><span class="kbd-sep">+</span><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></span>
           <span class="shortcut-desc" data-i18n="shortcuts.switchTabs">Switch between Dashboard, Lights and Settings</span>
         </div>
-        <div class="shortcut-item">
+        <div class="shortcut-row">
+          <span class="shortcut-keys"><kbd>Arrows</kbd> <kbd>Home</kbd> <kbd>End</kbd></span>
+          <span class="shortcut-desc" data-i18n="shortcuts.navGrid">Navigate keys and lightbar zones</span>
+        </div>
+        <div class="shortcut-row">
           <span class="shortcut-keys"><kbd data-i18n="shortcuts.keyClick">Click</kbd></span>
           <span class="shortcut-desc" data-i18n="shortcuts.selectSingle">Select a single key or LED zone</span>
         </div>
-        <div class="shortcut-item">
+        <div class="shortcut-row">
           <span class="shortcut-keys"><kbd>Ctrl</kbd> / <kbd>Shift</kbd><span class="kbd-sep">+</span><kbd data-i18n="shortcuts.keyClick">Click</kbd></span>
-          <span class="shortcut-desc" data-i18n="shortcuts.addRemove">Add or remove items from the selection</span>
+          <span class="shortcut-desc" data-i18n="shortcuts.addRemove">Add or remove items from selection</span>
         </div>
-        <div class="shortcut-item">
-          <span class="shortcut-keys"><kbd data-i18n="shortcuts.keyDrag">Drag area</kbd></span>
-          <span class="shortcut-desc" data-i18n="shortcuts.marquee">Multi-select rectangle on the keyboard</span>
+        <div class="shortcut-row">
+          <span class="shortcut-keys"><kbd data-i18n="shortcuts.keyDrag">Drag</kbd></span>
+          <span class="shortcut-desc" data-i18n="shortcuts.marquee">Box-select multiple keys or zones</span>
         </div>
-        <div class="shortcut-item">
+        <div class="shortcut-row">
           <span class="shortcut-keys"><kbd>Esc</kbd></span>
-          <span class="shortcut-desc" data-i18n="shortcuts.esc">Close dialogs or clear selection in Lights</span>
+          <span class="shortcut-desc" data-i18n="shortcuts.esc">Close dialog or clear selection</span>
         </div>
-        <div class="shortcut-item">
+        <div class="shortcut-row">
           <span class="shortcut-keys"><kbd>?</kbd></span>
-          <span class="shortcut-desc" data-i18n="shortcuts.help">Open this quick reference panel</span>
+          <span class="shortcut-desc" data-i18n="shortcuts.help">Open this panel</span>
         </div>
       </div>
     </div>
 
-    <div class="dialog-footer">
+    <div class="dialog-footer dialog-footer-split">
+      <div class="dialog-footer-left">
+        <button type="button" id="dlg-btn-tray" class="btn btn-secondary btn-sm" data-i18n="shortcuts.tray">Minimize to Tray</button>
+        <button type="button" id="dlg-btn-exit" class="btn btn-danger-ghost btn-sm" data-i18n="shortcuts.exit">Exit Application</button>
+      </div>
       <form method="dialog">
         <button type="submit" class="btn btn-primary btn-sm" value="close" autofocus data-i18n="shortcuts.close">Close</button>
       </form>
     </div>
   </dialog>
 
+  <!-- Exit Confirmation Dialog -->
   <dialog id="dialog-exit" class="app-dialog app-dialog-sm" closedby="any" aria-labelledby="dialog-exit-title">
     <div class="dialog-header">
-      <div class="dialog-title-wrap">
-        <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M8 2.2v5.3" />
-          <path d="M4.6 4.1a5.2 5.2 0 1 0 6.8 0" />
-        </svg>
-        <h1 id="dialog-exit-title" class="dialog-title" data-i18n="exit.title">Close application?</h1>
-      </div>
+      <h2 id="dialog-exit-title" class="dialog-title" data-i18n="exit.title">Close application?</h2>
     </div>
-
     <div class="dialog-body">
       <p class="dialog-copy" data-i18n="exit.body">
-        Closing the program will stop real-time RGB control for the Logitech G316 X 98. You can also minimize it to the system tray to keep it running in the background.
+        Stopping the app ends real-time RGB control for the G316 X 98. Minimize to tray to keep it running.
       </p>
     </div>
-
     <div class="dialog-footer">
       <form method="dialog" class="dialog-actions">
         <button type="submit" class="btn btn-ghost btn-sm" value="cancel" autofocus data-i18n="exit.cancel">Cancel</button>

@@ -1,67 +1,66 @@
 # Logitech G316 X 98 RGB Controller (`g316x_rgb`)
 
-A lightweight, native desktop application for real-time **per-key RGB** lighting control on the **Logitech G316 X 98** mechanical keyboard (`VID 0x046D`, `PID 0xC36B`), powered by **Logitech G LED Illumination SDK** (default) with an optional direct **HID++** fallback backend.
+A lightweight, native desktop application for real-time **per-key RGB** and **30-zone top lightbar** lighting control on the **Logitech G316 X 98** mechanical keyboard (`VID 0x046D`, `PID 0xC36B`).
 
-Built with **Rust** (`tao` + `wry` + `libloading` + `hidapi`) and an embedded, 100% offline **HTML/CSS/JS** interface rendered via Microsoft Edge WebView2 (Windows) or WebKitGTK (Linux).
+Built with **Rust** (`tao` + `wry` + `libloading` + `hidapi` + `windows` WinRT) and an embedded, 100% offline **HTML/CSS/JS** studio interface rendered via Microsoft Edge WebView2 (Windows).
 
 ---
-> [!WARNING]
-> **Logitech G HUB must be running** in the background for lighting effects to work.
-> Because the Logitech G LED SDK takes control globally, other G HUB devices (e.g. mice) may lose their lighting while this app is active. To prevent this, enable **On-Board Memory Mode** on those devices in G HUB.
+
+> [!NOTE]
+> **Choose the backend that fits your setup:**
+> - **G HUB SDK (Default):** Rock-solid 60 FPS control of the **97 per-key LEDs** while Logitech G HUB is running (the 30-zone top lightbar is not exposed by Logitech's legacy SDK).
+> - **Windows LampArray (Dynamic Lighting):** Controls **125 LEDs** (**95 keys + 30-zone top lightbar**) at ~30 FPS **while G HUB stays open**, serialized safely through Windows Dynamic Lighting (`logi_lamparray_service`).
+> - **HID++ Raw:** Controls all **127 LEDs** (**97 keys + 30-zone top lightbar**) up to 40 FPS directly over USB (close G HUB first to avoid device conflicts).
 
 ## Features
 
-- **Dual Output Backends:**
-  - **Logitech G LED Illumination SDK (Default):** Dynamically loads `sdk_legacy_led_x64.dll` / `LogitechLedEnginesWrapper.dll` bundled with Logitech G HUB via `libloading` (no crash if G HUB is closed or missing; auto-retries every 2 seconds). Encodes all 97 keys into Logitech's 21×6 BGRA bitmap (`LogiLedSetLightingFromBitmap`) with zero heap allocations and automatic per-key fallback (`LogiLedSetLightingForKeyWithKeyName`), driven by a hybrid 60 FPS frame pacer (`timeBeginPeriod(1)`).
-  - **Direct HID++ Fallback (Optional):** Enable via `G316X_BACKEND=hid` (or `auto`) to drive all **97 RGB keys** and the **30-zone front LED diffuser bar** directly over USB HID++ with fixed 3-LED group framing, modifier bank isolation, and ACK `0xFF` error inspection.
-- **5 Modular Lighting Effects (`src/effects/`):**
-  - **Static Color:** Native color picker, HEX input, R/G/B sliders, and 8 quick presets.
-  - **Color Wave:** 6 directions (`Left → Right`, `Right → Left`, `Top → Bottom`, `Bottom → Top`, `Center → Out`, `Outside → In`), spatial `Wave width`, and aspect-correct physical circular symmetry.
+- **3 Hardware Output Backends (Live Switchable in Settings):**
+  - **Logitech G HUB LED SDK (Default):** Dynamically loads `sdk_legacy_led_x64.dll` via native Win32 Registry lookup (60 s cache, zero `reg.exe` spawns). Drives all 97 keys via 21×6 BGRA bitmap (`LogiLedSetLightingFromBitmap`) with per-key fallback, dynamic `timeBeginPeriod(1)`, and AFK wake target re-assertion.
+  - **Windows LampArray (Dynamic Lighting):** Native WinRT `Windows.Devices.Lights.LampArray` backend using Logitech's VHF endpoint (`0x046D:0xC36B`) with zero USB collisions. Maps all 30 `Accent` lightbar zones sorted by physical `Position.X` and 95 `Control` keys via 2-tier matching (`VirtualKey` + physical nearest-neighbor fallback). Respects `MinUpdateInterval` (~33.3 ms / 30 FPS) with dirty-checking and includes a quick button to open `ms-settings:personalization-lighting`.
+  - **Direct HID++ Raw:** Drives all 97 keys and the 30-zone top lightbar directly over USB HID++ 2.0 with fixed 3-LED group framing, modifier bank isolation, conservative inter-packet pacing (`DATA_PACKET_INTERVAL = 1000 µs`, `COMMIT_SETTLE_DELAY = 2 ms`) and sleep-based waiting (no busy-spin CPU burn).
+- **9 Modular Zero-Allocation RGB Effects (`src/effects/`):**
+  - **Static Color:** Inline dependency-free Canvas HSV saturation/value picker, hue strip, HEX input, scrubbable R/G/B fields, and curated hardware swatches.
+  - **Color Wave:** 6 directions (`→ ← ↓ ↑ ◎ ◉` glyph grid), spatial `Wave width`, and aspect-correct symmetry across the top lightbar and key matrix.
   - **Rainbow Full:** Synchronous full-surface spectrum cycling (`5–360 °/s`).
-  - **Starlight:** Configurable background & star layers (`Static`, `Color Wave`, `Rainbow Full`), random key count, fade duration, precomputed per-frame caching, and golden-ratio temporal dithering for smooth low-brightness fades.
-  - **Reactive Ripple:** Logitech G HUB–style thin hollow ring with raised-cosine falloff and strict `(0, 0, 0)` black wake, fire-and-forget TTL expiration, lock-free SPSC atomic key queue (`WH_KEYBOARD_LL`), PS/2 Set-1 scan code mapping for ISO/Italian layouts, `AltGr` synthetic `LCtrl` filtering, `RWin`/`LLKHF_UP` handling, and self-healing repeat suppression.
-- **Unified Physical Matrix (`src/layout.rs`):** Single `KeyLayout` / `LedSpatialInfo` source of truth for all 97 keys and 30 light-bar zones.
-- **Visual Effect Style Cards:** Redesigned Lights Studio featuring 5 live CSS-animated preview cards synced to your active colors and wave direction.
-- **Interactive Keyboard Map:** Single-key click, modifier-click multi-selection, rubber-band marquee selection, and live hover tooltips.
-- **Live Overview Dashboard:** Mini-keyboard preview, static/dynamic ratio bar, and active color palette breakdown.
-- **System Tray Integration:** Closing the window with `X` hides the app to the system tray; the tray menu provides **Show** and **Quit** (cleanly restoring G HUB lighting via `LogiLedRestoreLighting` + `LogiLedShutdown`).
-- **Persistent Configuration & Profiles:** Automatic `config.json` persistence in the OS user data directory, plus manual JSON profile **import / export**.
-- **Auto-AFK Idle Handoff:** Configurable idle timeout (`10–600 s`) to automatically hand control back when away from the keyboard.
-- **Optional Windows Autostart:** Toggleable startup entry via `HKCU\...\Run` launching with `--minimized`.
-- **Multi-Language UI:** English (default), Italian, Spanish, French, and German with instant switching and saved preference.
-- **100% Offline:** All frontend assets are embedded directly into the binary with zero external CDN dependencies.
+  - **Starlight:** Independent background & star layers (`Static`, `Wave`, `Full`), entropic PRNG seeding, `f64` anti-drift clock, active-slot spawning, and golden-ratio temporal dithering.
+  - **Reactive Ripple:** Hollow raised-cosine ring with Reinhard soft-clipping, configurable background color, lock-free SPSC atomic key queue (`WH_KEYBOARD_LL` + `RenderSignal::try_notify()`), PS/2 Set-1 & ISO/Turkish key mapping.
+  - **Breathing:** Asymmetric organic curve with `Dual` / `Spectrum` modes and top-lightbar phase sync (`Sync`, `Invert`, `Wave`).
+  - **Aurora:** Multi-band drifting harmonic ribbons seamlessly bridging the 30-zone top bar and 97-key matrix (`Borealis`, `Sunset`, `Cyber`, `Custom`).
+  - **Typing Heatmap:** Per-key thermal accumulation with physical neighbor spread, exponential decay, and a symmetric center-out WPM/activity bar on the top 30-zone lightbar (`Thermal`, `Plasma`, `Ice`, `Custom`).
+  - **Scanner:** Anti-aliased high-precision beam with directional exponential wake (`Bounce`, `Sweep`, `Dual`) and sharper core resolution on the 30-zone lightbar.
+- **Global Color Pipeline (`src/effects/color_math.rs`):**
+  - **Global Brightness (`5–100%`)** accessible directly from the slim topbar.
+  - **Gamma 2.2 Correction** (precomputed 256-entry LUT) toggleable in Settings for perceptually smooth hardware gradients while keeping WebView sRGB previews accurate.
+- **Redesigned Matte Carbon Studio UI (`v0.3.0`):**
+  - Slim 42 px topbar + 28 px hardware status bar (`SDK` / `LAMPARRAY` / `HID++`, live FPS, AFK status, quick Save/Load).
+  - **Zero-scroll 2-column Lights Workbench** at `1260×780` with the **30-zone diffuser lightbar aligned at the TOP** (matching the physical G316 X 98), matte PBT-style keycaps, quick selection presets (`All Keys`, `LED Bar`, `WASD`, `Arrows`, `F-Row`, `Numpad`), docked 3×3 effect rail, and side-by-side `Apply to Selection` / `Apply to All`.
+  - Split IPC channel: event-driven `__g316xOnState` + compact `u32` `__g316xOnFrame` with `Uint32Array` dirty-checking (**0 Hz** when static, AFK, or on Settings).
+  - Full WAI-ARIA keyboard navigation (roving `tabindex` + arrow keys on tablist and 127-zone grid) and 3-layer CSS design tokens.
+- **Windows Integration & Reliability:**
+  - **Single-Instance Guard** (Win32 named mutex), **System Tray** recovery on Explorer restart (`TaskbarCreated`), synchronized **`WM_ENDSESSION`** shutdown flush, localized tray menu, atomic config file writes, buffered/throttled log with 2 MB rotation, **Auto-AFK** idle handoff (`10–600 s`), optional **Windows Autostart** (`HKCU\...\Run`), and **5-language UI** (`EN`, `IT`, `ES`, `FR`, `DE`).
+- **100% Offline:** All frontend assets are embedded directly into the binary with zero external CDN requests.
 
 ---
 
-## Known Limitations
-
-> **Important:** Please read before using the default Logitech G LED SDK backend.
-
-- **Takes control of all Logitech G HUB devices:** Even though the app explicitly calls `LogiLedSetTargetDevice(LOGI_DEVICETYPE_PERKEY_RGB)`, Logitech G HUB's LED Illumination SDK may still take over / affect lighting on **all connected Logitech G HUB devices** (mice, headsets, and other peripherals) while the app is running. Exiting via **Quit** in the system tray cleanly restores G HUB's lighting.
-- **Requires Logitech G HUB running** for the default SDK backend (`sdk_legacy_led_x64.dll` is installed with G HUB).
-- **30-zone front light bar:** Logitech's 21×6 per-key SDK bitmap does not expose individual zones for the G316 X 98's 30-zone front light bar. To control the light bar zones independently, use the optional direct HID++ backend (`G316X_BACKEND=hid`) with G HUB closed.
-
----
-
-## Screenshots
+## Screenshots (`v0.3.0`)
 
 ### Dashboard
-Live connection status, AFK/idle state, mini-keyboard preview, static/dynamic breakdown, and quick profile save/load.
+Compact telemetry strip, live top-lightbar mini-keyboard preview, per-mode breakdown, and profile manager.
 
 ![Dashboard](docs/screenshots/dashboard.png)
 
-### Lights Studio — Visual Effect Cards & Color Wave
-Interactive 97-key + 30-zone LED bar map with the redesigned 5-card animated style selector (*Static*, *Color Wave*, *Rainbow Full*, *Starlight*, *Reactive Ripple*) and 6-direction Color Wave controls.
+### Lights Studio — Split Workbench & Aurora
+Top-aligned 30-zone diffuser lightbar above the 97-key matte PBT matrix, quick-select bar, 3×3 effect selector, and contextual Aurora controls with side-by-side Apply actions.
 
 ![Lights Studio](docs/screenshots/lights.png)
 
 ### Lights Studio — Starlight
-Contextual controls for Starlight background layer, star layer, active star count, and fade duration.
+Segmented controls for Starlight background/star layers, inline color pickers, star count, and fade duration.
 
 ![Lights Studio - Starlight](docs/screenshots/lights-starlight.png)
 
 ### Settings
-Windows autostart configuration, Auto-AFK idle handoff timeout, and application/hardware info (`v0.2.0`).
+Live Hardware Backend selector (`G HUB SDK` / `Windows LampArray` / `HID++ Raw` / `Auto`), Dynamic Lighting helper, Gamma 2.2 toggle, Auto-AFK timeout, Windows Autostart (collapsible Registry details), and version info (`v0.3.0`).
 
 ![Settings](docs/screenshots/settings.png)
 
@@ -70,15 +69,17 @@ Windows autostart configuration, Auto-AFK idle handoff timeout, and application/
 ## Requirements
 
 - **Rust toolchain:** 1.75+ recommended (Edition 2021)
-- **Operating System:** Windows 10/11 with **Microsoft Edge WebView2 Runtime** (primary target)
-- **Software (Default SDK Backend):** **Logitech G HUB** installed and running
+- **Operating System:** Windows 10/11 with **Microsoft Edge WebView2 Runtime**
 - **Hardware:** Logitech G316 X 98 keyboard (`VID 0x046D`, `PID 0xC36B`)
+- **Software:**
+  - **G HUB SDK / Windows LampArray:** Logitech G HUB installed and running (for `LampArray`, also enable *Use Dynamic Lighting on my devices* in Windows Settings).
+  - **HID++ Raw:** Close Logitech G HUB to avoid USB contention.
 
 ---
 
 ## Build & Run
 
-```bash
+```powershell
 # Clone the repository
 git clone https://github.com/OnlyTegra/G316X.git
 cd G316X
@@ -86,7 +87,7 @@ cd G316X
 # Run in debug mode
 cargo run
 
-# Build an optimized release binary
+# Build optimized release binary
 cargo build --release
 ```
 
@@ -99,27 +100,27 @@ target/release/g316x_rgb.exe
 ### Launch Flags
 
 - `--minimized` — Starts the application hidden in the system tray.
+- `--probe-lightbar-sdk [--hold-ms <N>]` — Diagnostic CLI probe that tests Logitech LED SDK exports, unused bitmap cells, and HID++ Interface 2 coexistence without opening the GUI.
 
-### Environment Variables & Backend Options
+### Environment Variables
 
 | Variable | Values | Description |
 | --- | --- | --- |
-| `G316X_BACKEND` | `sdk` (default), `hid`, `auto` | Choose Logitech G LED SDK (`sdk`), direct USB HID++ fallback (`hid`, requires closing G HUB), or auto-select (`auto`). |
+| `G316X_BACKEND` | `sdk` (default), `lamp_array`, `hid`, `auto` | Override saved backend preference (`G HUB SDK`, `Windows LampArray`, `HID++ Raw`, or `Auto`). |
 | `G316X_LOGI_MODE` | `bitmap` (default), `keyname` | Select `LogiLedSetLightingFromBitmap` or per-key `LogiLedSetLightingForKeyWithKeyName`. |
 | `G316X_LOGI_LED_DLL` | `<path>` | Override path to `sdk_legacy_led_x64.dll` / `LogitechLedEnginesWrapper.dll`. |
-| `G316X_RIPPLE_DEBUG` | `1` / `true` | Enable opt-in debug logging for `WH_KEYBOARD_LL` ripple trigger events. |
-| `G316X_HID_DEBUG` | `1` / `true` | Enable opt-in verbose TX frame & ACK logging for the HID++ fallback backend. |
+| `G316X_RIPPLE_DEBUG` | `1` / `true` | Enable opt-in debug logging for `WH_KEYBOARD_LL` ripple triggers. |
+| `G316X_HID_DEBUG` | `1` / `true` | Enable opt-in verbose TX frame & ACK logging for the HID++ backend. |
 
 ### Configuration File
 
-Settings and lighting layouts are saved automatically to `config.json` in the OS user data directory:
+Settings and lighting layouts are saved atomically to `config.json` (v5, auto-migrates v1–v4 and safely falls back legacy `"hybrid"` preference to `"sdk"`):
 
 - **Windows:** `%APPDATA%\g316x_rgb\config.json`
-- **Linux / Unix:** `~/.config/g316x_rgb/config.json`
 
 ### Running Tests
 
-```bash
+```powershell
 cargo test
 ```
 
@@ -129,38 +130,46 @@ cargo test
 
 ```text
 G316X/
-├── Cargo.toml                 # Crate manifest (g316x_rgb v0.2.0)
+├── Cargo.toml                 # Crate manifest (g316x_rgb v0.3.0)
 ├── Cargo.lock                 # Locked dependency versions
+├── CHANGELOG.md               # Release history
 ├── Logitech_G316_X_98.js      # Keyboard hardware/LED reference script
-├── docs/screenshots/          # Updated UI screenshots (v0.2.0)
+├── docs/screenshots/          # UI screenshots (v0.3.0)
 ├── src/
-│   ├── main.rs                # Application entry point, window & event loop
-│   ├── state.rs               # Shared state, lighting config & persistence
-│   ├── layout.rs              # Unified KeyLayout matrix (97 keys + 30 LED zones)
+│   ├── main.rs                # Entry point, single-instance guard, tao/wry loop
+│   ├── state.rs               # Shared KeyboardState, RenderSignal::try_notify, config v5
+│   ├── layout.rs              # Unified KeyLayout (top lightbar y=0, 97 keys + 30 zones)
 │   ├── backend/
-│   │   ├── mod.rs             # Output backend selector (SDK default / HID++ fallback)
-│   │   └── logi_led_sdk.rs    # Logitech G LED SDK dynamic FFI backend (libloading)
+│   │   ├── mod.rs             # Backend selector & atomic RenderTelemetry
+│   │   ├── logi_led_sdk.rs    # Logitech G LED SDK backend (native Registry, dynamic timer)
+│   │   ├── lamp_array.rs      # Native Windows LampArray (Dynamic Lighting) backend
+│   │   └── sdk_probe.rs       # Diagnostic --probe-lightbar-sdk CLI tool
 │   ├── effects/
-│   │   ├── mod.rs             # Effect trait, shared helpers & benchmarks
-│   │   ├── color_wave.rs      # 6-direction Color Wave with spatial wave width
-│   │   ├── rainbow_full.rs    # Synchronous full-surface Rainbow Full
-│   │   ├── starlight.rs       # Cached Starlight with temporal dithering
-│   │   └── reactive_ripple.rs # Lock-free G HUB-style Reactive Ripple & hook
-│   ├── hid_backend.rs         # Optional direct Logitech HID++ fallback backend
-│   ├── ipc.rs                 # WebView ↔ Rust message bridge
-│   ├── tray.rs                # System tray icon & context menu (Show / Quit)
-│   ├── autostart.rs           # Windows HKCU Run registry autostart helper
+│   │   ├── mod.rs             # Effect trait, EffectParams & benchmarks
+│   │   ├── color_math.rs      # Gamma 2.2 LUT, brightness scaling, soft-clipping, packing
+│   │   ├── color_wave.rs      # 6-direction Color Wave
+│   │   ├── rainbow_full.rs    # Synchronous Rainbow Full
+│   │   ├── starlight.rs       # Entropic f64 Starlight with active-slot masking
+│   │   ├── reactive_ripple.rs # Lock-free WH_KEYBOARD_LL Reactive Ripple
+│   │   ├── breathing.rs       # Organic asymmetric dual-tone/spectrum Breathing
+│   │   ├── aurora.rs          # Multi-band northern-lights Aurora ribbons
+│   │   ├── heatmap.rs         # Reactive Typing Heatmap + top-bar WPM meter
+│   │   └── scanner.rs         # Precision Bounce/Sweep/Dual Scanner beam
+│   ├── hid_backend.rs         # Direct USB HID++ 2.0 backend (sleep-based pacing)
+│   ├── ipc.rs                 # Split __g316xOnState / __g316xOnFrame IPC bridge
+│   ├── tray.rs                # System tray (TaskbarCreated recovery, WM_ENDSESSION sync)
+│   ├── autostart.rs           # Windows HKCU Run registry helper
 │   ├── file_dialog.rs         # Native JSON profile import/export dialogs
-│   ├── win_platform.rs        # Windows-specific platform helpers (idle/AFK, etc.)
-│   └── logger.rs              # File/diagnostic logging helper
+│   ├── win_platform.rs        # SingleInstanceGuard, atomic writes, idle/AFK, URL launcher
+│   └── logger.rs              # Buffered/throttled logger with 2 MB rotation
 └── ui/
-    ├── index.html             # Embedded app shell
-    ├── style.css              # Offline UI styling & animated effect cards
-    ├── i18n.js                # Multi-language translations (EN, IT, ES, FR, DE)
-    ├── app.js                 # Core UI controller & IPC client
-    ├── dashboard.js           # Overview dashboard & live mini-keyboard preview
-    ├── lights.js              # Interactive map, effect cards & studio controls
-    └── settings.js            # Preferences, AFK, autostart, profiles & language
+    ├── index.html             # Matte Carbon shell (42px topbar + 28px status bar)
+    ├── style.css              # 3-layer CSS token design system
+    ├── i18n.js                # 5-language dictionary (EN, IT, ES, FR, DE)
+    ├── app.js                 # IPC bridge, dirty-checked frame loop, Canvas HSV picker
+    ├── dashboard.js           # Telemetry strip, mini-preview & profile manager
+    ├── lights.js              # Split workbench, top lightbar, 9-effect inspector
+    └── settings.js            # Backend selector, Dynamic Lighting helper, Gamma, AFK
 ```
 
 ---

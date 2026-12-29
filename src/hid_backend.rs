@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use hidapi::{HidApi, HidDevice};
 
+use crate::backend::RenderTelemetry;
 use crate::effects::reactive_ripple::GlobalKeyListener;
 use crate::layout::{
     HID_INTERFACE, HID_USAGE_LONG, HID_USAGE_PAGE, HID_USAGE_SHORT, KEY_COUNT, LIGHT_BAR_COUNT,
@@ -263,14 +264,15 @@ impl Drop for HighResTimerGuard {
 }
 
 fn pace_until(deadline: Instant) {
+    const FINE_SPIN_THRESHOLD: Duration = Duration::from_micros(350);
     loop {
         let now = Instant::now();
         if now >= deadline {
             break;
         }
         let remaining = deadline.saturating_duration_since(now);
-        if remaining > SPIN_THRESHOLD {
-            thread::sleep(remaining - SPIN_THRESHOLD);
+        if remaining > FINE_SPIN_THRESHOLD {
+            thread::sleep(remaining - FINE_SPIN_THRESHOLD);
         } else {
             std::hint::spin_loop();
         }
@@ -1499,6 +1501,7 @@ fn run_render_thread(
     slot: Arc<LatestFrameSlot>,
 ) {
     let _exit_guard = ExitFlagGuard(exited);
+    let mut timer_guard: Option<HighResTimerGuard> = None;
     logger::info("HID", "Thread render/pacer RGB avviato (60 FPS target).");
 
     let mut last_tick = Instant::now();
@@ -1632,9 +1635,12 @@ fn run_render_thread(
             next_frame = tick_start;
         }
 
-        // Hybrid high-precision 60 FPS frame pacer (backed by timeBeginPeriod(1) on Windows):
-        // sleeps on the condvar until ~2 ms before deadline, then briefly spin-waits for exact pacing.
+        // Hybrid high-precision 60 FPS frame pacer (backed by dynamic timeBeginPeriod(1) on Windows):
+        // acquires the 1 ms timer only during active animation bursts and releases it when idle/AFK.
         if active_dynamic && !should_be_afk {
+            if timer_guard.is_none() {
+                timer_guard = Some(HighResTimerGuard::new());
+            }
             next_frame += TARGET_DYNAMIC_INTERVAL;
             let now = Instant::now();
             if next_frame < now {
@@ -1645,6 +1651,7 @@ fn run_render_thread(
                 next_frame = Instant::now();
             }
         } else {
+            timer_guard = None;
             signal.wait_timeout_since(seen_seq, STATIC_IDLE_POLL_INTERVAL);
             next_frame = Instant::now();
         }
@@ -1663,6 +1670,7 @@ fn run_io_thread(
     exited: Arc<AtomicBool>,
     signal: Arc<RenderSignal>,
     slot: Arc<LatestFrameSlot>,
+    telemetry: Arc<RenderTelemetry>,
 ) {
     let _exit_guard = ExitFlagGuard(exited);
     logger::info("HID", "Thread trasporto USB HID++ avviato.");
@@ -1678,6 +1686,9 @@ fn run_io_thread(
     let mut last_heartbeat = Instant::now();
     let mut heartbeat_frames: u64 = 0;
     let mut heartbeat_max_write = Duration::ZERO;
+    let mut fps_window_start = Instant::now();
+    let mut fps_window_frames: u64 = 0;
+    let mut last_actual_fps: f32 = 0.0;
     let mut is_afk = false;
     let mut applied_firmware_idle_secs: u16 = DEFAULT_ONBOARD_IDLE_SECS;
     let mut needs_full_sync = true;
@@ -1995,15 +2006,17 @@ fn run_io_thread(
                 last_sent_revision = Some(consumed.frame_revision);
                 frames_since_connect = frames_since_connect.saturating_add(1);
                 heartbeat_frames = heartbeat_frames.saturating_add(1);
+                fps_window_frames = fps_window_frames.saturating_add(1);
                 if max_write > heartbeat_max_write {
                     heartbeat_max_write = max_write;
                 }
-                {
-                    let (mut guard, acquired_at) =
-                        lock_state_traced(&state, "increment_frames", trace_this_frame);
-                    guard.increment_frames_sent();
-                    release_state_lock(guard, acquired_at, "increment_frames", trace_this_frame);
+                let win_secs = fps_window_start.elapsed().as_secs_f32();
+                if win_secs >= 0.5 {
+                    last_actual_fps = fps_window_frames as f32 / win_secs;
+                    fps_window_start = Instant::now();
+                    fps_window_frames = 0;
                 }
+                telemetry.record_frame(last_actual_fps);
                 let elapsed = tick_start.elapsed();
                 if elapsed > SLOW_FRAME_THRESHOLD {
                     logger::warn(
@@ -2133,12 +2146,17 @@ pub struct HidRenderService {
     slot: Arc<LatestFrameSlot>,
     render_handle: Option<JoinHandle<()>>,
     io_handle: Option<JoinHandle<()>>,
-    _timer_guard: HighResTimerGuard,
 }
 
 impl HidRenderService {
     pub fn start(state: Arc<Mutex<KeyboardState>>) -> Self {
-        let timer_guard = HighResTimerGuard::new();
+        Self::start_with_telemetry(state, Arc::new(RenderTelemetry::new(60)))
+    }
+
+    pub fn start_with_telemetry(
+        state: Arc<Mutex<KeyboardState>>,
+        telemetry: Arc<RenderTelemetry>,
+    ) -> Self {
         let running = Arc::new(AtomicBool::new(true));
         let exited = Arc::new(AtomicBool::new(false));
         let io_exited = Arc::new(AtomicBool::new(false));
@@ -2192,12 +2210,20 @@ impl HidRenderService {
             let io_state = Arc::clone(&state);
             let io_signal = Arc::clone(&signal);
             let io_slot = Arc::clone(&slot);
+            let io_telemetry = Arc::clone(&telemetry);
 
             logger::info("main", "Creazione thread 'g316x-hid-io'...");
             match thread::Builder::new()
                 .name("g316x-hid-io".to_string())
                 .spawn(move || {
-                    run_io_thread(io_state, io_running, io_done, io_signal, io_slot);
+                    run_io_thread(
+                        io_state,
+                        io_running,
+                        io_done,
+                        io_signal,
+                        io_slot,
+                        io_telemetry,
+                    );
                 }) {
                 Ok(h) => {
                     logger::info("main", "Thread 'g316x-hid-io' creato con successo.");
@@ -2233,7 +2259,6 @@ impl HidRenderService {
             slot,
             render_handle,
             io_handle,
-            _timer_guard: timer_guard,
         }
     }
 
@@ -2451,7 +2476,6 @@ mod tests {
             slot: Arc::new(LatestFrameSlot::new()),
             render_handle: Some(handle),
             io_handle: None,
-            _timer_guard: HighResTimerGuard(false),
         };
         let start = Instant::now();
         service.shutdown();

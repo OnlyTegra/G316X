@@ -19,6 +19,10 @@ pub const LIGHT_BAR_COUNT: usize = 30;
 pub const TOTAL_LED_SLOTS: usize = KEY_COUNT + LIGHT_BAR_COUNT;
 pub const UI_GRID_WIDTH: f32 = 21.25;
 pub const UI_GRID_HEIGHT: f32 = 6.25;
+/// Physical vertical spacing between the top-edge lightbar and the top of the F-row keys.
+pub const LIGHT_BAR_OFFSET_Y: f32 = 0.75;
+/// Total physical matrix height including the top-edge lightbar.
+pub const PHYSICAL_HEIGHT: f32 = UI_GRID_HEIGHT + LIGHT_BAR_OFFSET_Y;
 
 /// Precomputed spatial metadata for a single addressable LED (key or light bar zone).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -27,7 +31,7 @@ pub struct LedSpatialInfo {
     pub index: usize,       // 0..97 for keys, 0..30 for light bar zones
     pub is_light_bar: bool,
     pub x: f32,             // physical X in key units [0.0..=21.25]
-    pub y: f32,             // physical Y in key units [0.0..=6.25]
+    pub y: f32,             // physical Y in key units [0.0..=PHYSICAL_HEIGHT]
     pub nx: f32,            // normalized X [0.0..=1.0]
     pub ny: f32,            // normalized Y [0.0..=1.0]
     pub radial_norm: f32,   // aspect-correct physical distance from center / half_diagonal [0.0..=1.0]
@@ -49,7 +53,7 @@ pub struct KeyLayout {
 impl KeyLayout {
     fn build() -> Self {
         let width = UI_GRID_WIDTH;
-        let height = UI_GRID_HEIGHT;
+        let height = PHYSICAL_HEIGHT;
         let center_x = width * 0.5;
         let center_y = height * 0.5;
         let diagonal = width.hypot(height);
@@ -70,7 +74,7 @@ impl KeyLayout {
         for (i, key) in KEYS.iter().enumerate() {
             let (rx, ry, rw, rh) = key.ui_rect;
             let x = rx + rw * 0.5;
-            let y = ry + rh * 0.5;
+            let y = LIGHT_BAR_OFFSET_Y + ry + rh * 0.5;
             let nx = (x / width).clamp(0.0, 1.0);
             let ny = (y / height).clamp(0.0, 1.0);
             let radial_norm = ((x - center_x).hypot(y - center_y) / half_diagonal).clamp(0.0, 1.0);
@@ -91,7 +95,7 @@ impl KeyLayout {
         for z in 0..LIGHT_BAR_COUNT {
             let nx = (z as f32) / denom;
             let x = nx * width;
-            let y = height;
+            let y = 0.0;
             let radial_norm = ((x - center_x).hypot(y - center_y) / half_diagonal).clamp(0.0, 1.0);
             light_bar[z] = LedSpatialInfo {
                 slot: KEY_COUNT + z,
@@ -100,7 +104,7 @@ impl KeyLayout {
                 x,
                 y,
                 nx,
-                ny: 1.0,
+                ny: 0.0,
                 radial_norm,
             };
         }
@@ -478,10 +482,10 @@ mod tests {
         let layout = KeyLayout::global();
         let eps = 1e-4;
         assert!((layout.width - 21.25).abs() < eps);
-        assert!((layout.height - 6.25).abs() < eps);
+        assert!((layout.height - 7.0).abs() < eps);
         assert!((layout.center_x - 10.625).abs() < eps);
-        assert!((layout.center_y - 3.125).abs() < eps);
-        let expected_diag = 21.25_f32.hypot(6.25);
+        assert!((layout.center_y - 3.5).abs() < eps);
+        let expected_diag = 21.25_f32.hypot(7.0);
         assert!((layout.diagonal - expected_diag).abs() < eps);
         assert!((layout.half_diagonal - expected_diag * 0.5).abs() < eps);
         assert_eq!(TOTAL_LED_SLOTS, 127);
@@ -521,12 +525,13 @@ mod tests {
                 assert!(!info.is_light_bar);
                 assert_eq!(info.index, slot);
                 assert_eq!(layout.key(info.index), Some(info));
+                assert!(info.y >= LIGHT_BAR_OFFSET_Y);
             } else {
                 assert!(info.is_light_bar);
                 assert_eq!(info.index, slot - KEY_COUNT);
                 assert_eq!(layout.light_bar_zone(info.index), Some(info));
-                assert!((info.y - layout.height).abs() < 1e-6);
-                assert!((info.ny - 1.0).abs() < 1e-6);
+                assert!(info.y.abs() < 1e-6);
+                assert!(info.ny.abs() < 1e-6);
             }
         }
         assert!(layout.by_slot(TOTAL_LED_SLOTS).is_none());
@@ -544,6 +549,7 @@ mod tests {
         let z = layout.key(find_key_index_by_id(0x1A).unwrap()).unwrap();
         let space = layout.key(find_key_index_by_id(0x29).unwrap()).unwrap();
 
+        assert!(layout.light_bar[0].y < f1.y);
         assert!(f1.y < num1.y);
         assert!(num1.y < q.y);
         assert!(q.y < a.y);

@@ -26,8 +26,7 @@ mod win_reg {
     use std::ptr;
 
     use super::{
-        format_autostart_command, AUTOSTART_ARG, HKEY_CURRENT_USER, LOG_TAG, RUN_KEY_PATH,
-        RUN_VALUE_NAME,
+        format_autostart_command, HKEY_CURRENT_USER, LOG_TAG, RUN_KEY_PATH, RUN_VALUE_NAME,
     };
     use crate::logger;
 
@@ -101,22 +100,35 @@ mod win_reg {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    fn matches_exe_or_flag(value: &str, current_exe: Option<&Path>) -> bool {
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
+    fn extract_command_executable(command: &str) -> &str {
+        let trimmed = command.trim();
+        if let Some(rest) = trimmed.strip_prefix('"') {
+            if let Some(end_quote) = rest.find('"') {
+                return rest[..end_quote].trim();
+            }
+            return rest.trim();
+        }
+        trimmed.split_whitespace().next().unwrap_or("")
+    }
+
+    fn normalize_windows_path(raw: &str) -> String {
+        raw.trim()
+            .trim_matches('"')
+            .replace('/', "\\")
+            .to_ascii_lowercase()
+    }
+
+    pub(super) fn matches_exe_path(value: &str, current_exe: Option<&Path>) -> bool {
+        let Some(exe) = current_exe else {
+            return false;
+        };
+        let cmd_exe = extract_command_executable(value);
+        if cmd_exe.is_empty() {
             return false;
         }
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.contains(AUTOSTART_ARG) {
-            return true;
-        }
-        if let Some(exe) = current_exe {
-            let exe_lower = exe.display().to_string().to_ascii_lowercase();
-            if lower.contains(&exe_lower) {
-                return true;
-            }
-        }
-        false
+        let cmd_norm = normalize_windows_path(cmd_exe);
+        let exe_norm = normalize_windows_path(&exe.display().to_string());
+        cmd_norm == exe_norm
     }
 
     pub fn is_autostart_enabled() -> Result<bool, String> {
@@ -198,7 +210,7 @@ mod win_reg {
         let decoded = String::from_utf16_lossy(&slice[..end]);
 
         let current_exe = std::env::current_exe().ok();
-        Ok(matches_exe_or_flag(&decoded, current_exe.as_deref()))
+        Ok(matches_exe_path(&decoded, current_exe.as_deref()))
     }
 
     pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
